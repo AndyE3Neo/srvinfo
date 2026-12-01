@@ -472,7 +472,10 @@ redact() {
       }
       # user:password@host URLs
       if (line ~ /:\/\/[^\/@:]+:[^\/@]+@/) { gsub(/:\/\/[^\/@:]+:[^\/@]+@/, "://[REDACTED]@", line); print line; next }
-      # long base64/hex blobs that smell like keys (44-char base64 with '=' and no spaces)
+      # long base64/hex blobs that smell like keys (44-char base64 ending in a pad
+      # character, with no spaces). No apostrophes may appear in this program: bash
+      # ends a single-quoted string at the first one, so a pair silently splits the
+      # program and an odd count breaks the script outright.
       if (line ~ /^[A-Za-z0-9+\/]{40,64}=?$/ && line !~ /[[:space:]]/) { print "[REDACTED key-like value]"; next }
       print line
     }
