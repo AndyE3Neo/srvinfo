@@ -256,7 +256,11 @@ started={{.State.StartedAt}}' 2>&1 || echo "inspect failed for $c"
   fi
   end_section docker_compose_files
 
-  run docker_container_env_keys sh -c "docker ps -q | while read c; do echo \"--- \$c\"; docker inspect \$c --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed 's/=.*//'; done"
+  # SINGLE-quoted shell string so the format braces reach docker untouched, and `$c`
+  # is QUOTED: an unquoted id is split on whitespace and glob-expanded, so a container
+  # whose name contains a space or a wildcard character produced a broken command
+  # rather than an error.
+  run docker_container_env_keys sh -c 'docker ps -q | while read -r c; do echo "--- $c"; docker inspect "$c" --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed "s/=.*//"; done'
 else
   section docker_ps
   echo '[docker not installed]'
@@ -465,7 +469,21 @@ redact() {
       if (line ~ /(password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|bearer|credential|_key=|KEY=)/) {
         # mask only the value part, keep the key so the doc still shows what exists
         gsub(/=[^[:space:]]+/, "=[REDACTED]", line)
+        # Two rules instead of one, so a URL SURVIVES while key:value stays covered.
+        #
+        # The single rule `:[[:space:]]*[^[:space:]]+` also matched the `://` of every
+        # URL, so a line mentioning a token AND a URL came out as
+        # "https: [REDACTED]" — the URL was destroyed and the reader lost the very
+        # context the audit exists to record. Requiring a SPACE (`:[[:space:]]+`) fixes
+        # the URL but stops covering `key:value` with no space, which is normal in YAML
+        # flow style and JSON — a real credential would then be committed.
+        #
+        # Splitting it avoids both: the first rule handles the spaced form, the second
+        # the unspaced one, and neither can match `://` because the character after
+        # that colon is `/`. POSIX awk has no backreferences in a gsub replacement, so
+        # one rule with a capture group is not available.
         gsub(/: [^[:space:]]+/, ": [REDACTED]", line)
+        gsub(/:[^/[:space:]][^[:space:]]*/, ": [REDACTED]", line)
         gsub(/Bearer [A-Za-z0-9._-]+/, "Bearer [REDACTED]", line)
         print line
         next
