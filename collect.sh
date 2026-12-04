@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  collect.sh — VPS documentation collector / сборщик данных для документации
-#  Version: 2.1.1
+#  Version: 2.2.0
 #
 #  Derived from AndyE3Neo/srvinfo audit.sh (same information backbone), with:
 #    * structured section markers      -> machine-parseable output
@@ -35,7 +35,7 @@
 # ==============================================================================
 set -o pipefail
 
-VERSION="2.1.1"
+VERSION="2.2.0"
 LABEL=""
 OUTFILE=""
 REDACT=1
@@ -167,6 +167,32 @@ run_if net_routes    ip         ip route
 run_if net_routes6   ip         ip -6 route
 run_if net_neigh     ip         ip neigh
 run_if net_dns       cat        cat /etc/resolv.conf
+
+# Policy-based routing. `ip route` alone does NOT show this: a host can route by
+# fwmark via `ip rule` into a separate table, with membership held in ipset sets
+# and the rules applied by the owner's own scripts. Rebuilding such a host without
+# those is impossible, and they existed only on a disk with no backup — which is
+# why this section exists.
+#
+# capture_routing.sh does the deep capture. It is called only when present, so
+# collect.sh still works as a standalone file fetched from GitHub with no repo
+# around it.
+run_if net_rules     ip         ip rule show
+run_if net_tables    sh         -c 'for t in $(ip route show table all 2>/dev/null | grep -oE "table [a-z0-9]+" | awk "{print \$2}" | sort -u); do echo "--- table $t"; ip route show table "$t" 2>/dev/null; done'
+run_if net_ipsets    sh         -c 'command -v ipset >/dev/null 2>&1 && { ipset list -n; echo "--- membership counts"; for s in $(ipset list -n); do printf "%s: %s entries\n" "$s" "$(ipset list "$s" 2>/dev/null | grep -cE "^[0-9]")"; done; } || echo "[ipset not installed]"'
+run_if net_fwmarks   sh         -c 'command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -iE "mark|fwmark" | head -n 40 || echo "[nft not available]"'
+if [ -r /usr/local/bin/capture_routing.sh ]; then
+  run routing_capture /usr/local/bin/capture_routing.sh --stdout
+elif [ -r /root/capture_routing.sh ]; then
+  run routing_capture /root/capture_routing.sh --stdout
+elif [ -r ./capture_routing.sh ]; then
+  run routing_capture ./capture_routing.sh --stdout
+else
+  section routing_capture
+  echo "[capture_routing.sh not found: routing scripts and ipset contents not captured]"
+  echo "[place it at /usr/local/bin/capture_routing.sh or beside collect.sh]"
+  end_section routing_capture
+fi
 
 # ---------------------------------------------------------------- sockets
 run_if listening_ports ss        ss -tulnp
