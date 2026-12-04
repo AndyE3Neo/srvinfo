@@ -38,7 +38,7 @@
 # ==============================================================================
 set -uo pipefail
 
-VERSION="1.0.0"
+VERSION="1.2.0"
 
 # НАСТРОЙКИ НЕ ХРАНЯТСЯ ЗДЕСЬ. Этот файл лежит в ПУБЛИЧНОМ репозитории, поэтому
 # в нём нет ни адреса хранилища, ни логина, ни пароля, ни имён хостов владельца.
@@ -78,12 +78,21 @@ usage() {
   cat <<'USAGE'
 secure_backup.sh — encrypt on the host, then upload to FTP
 
+  --what PRESET     back up a ready-made set (see --list); the preset name becomes
+                    the archive label, so --name is not needed with it
   --path DIR        directory or file to back up (repeatable)
-  --name NAME       label used in the archive name (required with --path)
+  --name NAME       label used in the archive name (required with --path only)
   --keep N          how many archives to keep locally AND remotely (default 5)
   --no-upload       encrypt only; leave the file in the staging directory
-  --list            show what is staged and what is on the FTP
+  --list            list the presets, then what is staged and what is on the FTP
   --help            this text
+
+Examples / Примеры:
+  secure_backup.sh --list
+  secure_backup.sh --what etc-wireguard
+  secure_backup.sh --what phobos --keep 3
+  secure_backup.sh --path /root/myapp --name myapp
+  secure_backup.sh --no-upload --what etc-wireguard     # test, uploads nothing
 
 Requires: openssl, tar, curl. The PUBLIC key must be at /etc/vps-backup.pub and the
 connection settings at /etc/vps-backup.conf (chmod 600, root only).
@@ -314,11 +323,39 @@ UPLOAD=1
 NAME=""
 PATHS=()
 DO_LIST=0
+PRESET=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --path)   shift; PATHS+=("${1:-}") ;;
-    --what)   shift; PRESET="${1:-}"; mapfile -t -O "${#PATHS[@]}" PATHS < <(preset_paths "$PRESET") || die "неизвестный набор: $PRESET" ;;
+    --what)
+      shift
+      PRESET="${1:-}"
+      # Проверка ДО чтения списка. `mapfile ... < <(preset_paths X) || die` не
+      # ловит ошибку: код возврата берётся у mapfile, а он успешен даже когда
+      # подстановка ничего не вывела. Неизвестный набор давал ПУСТОЙ список, и
+      # пользователь видел «укажите --path или --what» вместо названия ошибки.
+      #
+      # Validate BEFORE reading the list: `mapfile ... < <(cmd) || die` checks
+      # mapfile's own status, which is 0 even when the substitution printed nothing.
+      if ! preset_paths "$PRESET" >/dev/null; then
+        printf 'неизвестный набор: %s\n\n' "$PRESET" >&2
+        list_presets >&2
+        exit 1
+      fi
+      # Список читается через `while read`, а НЕ через `mapfile`: mapfile —
+      # встроенная команда bash, и при запуске через `sh script` (dash) её нет.
+      # Чтение в подоболочке не сохранило бы массив, поэтому используется
+      # здесь-строка и обычный while.
+      #
+      # `while read`, not `mapfile`: mapfile is a bash builtin and is absent under
+      # `sh`/dash. Reading in a subshell would lose the array, hence the here-string.
+      while IFS= read -r _preset_path; do
+        [ -n "$_preset_path" ] && PATHS+=("$_preset_path")
+      done <<PRESET_PATHS
+$(preset_paths "$PRESET")
+PRESET_PATHS
+      ;;
     --name)   shift; NAME="${1:-}" ;;
     --keep)   shift; KEEP="${1:-5}" ;;
     --no-upload) UPLOAD=0 ;;
@@ -338,7 +375,24 @@ if [ "$DO_LIST" -eq 1 ]; then
 fi
 
 [ "${#PATHS[@]}" -gt 0 ] || { usage; die "укажите --path или --what"; }
-[ -n "$NAME" ] || die "укажите --name (метка для имени архива)"
+
+# ИМЯ АРХИВА. При `--what` имя берётся из названия набора — это и есть метка, и
+# требовать её ещё раз незачем. Так было задумано в справке («required with
+# --path»), но проверка требовала --name ВСЕГДА, поэтому документированный вызов
+# `--what etc-wireguard` отказывался работать. При `--path` имя обязательно:
+# произвольный путь ни о чём не говорит, и без метки архивы разных каталогов
+# были бы неразличимы.
+#
+# The archive name comes from the preset when `--what` is used; requiring it again
+# contradicted the help text and broke the documented invocation. With `--path` it
+# stays mandatory, because a bare path is not a meaningful label.
+if [ -z "$NAME" ]; then
+  if [ -n "$PRESET" ]; then
+    NAME="$PRESET"
+  else
+    die "укажите --name (метка для имени архива, обязательна с --path)"
+  fi
+fi
 
 preflight
 [ "$UPLOAD" -eq 1 ] && read_conf
