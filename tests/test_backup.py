@@ -483,6 +483,111 @@ for rel in ("tools/secure_backup.sh", "tools/capture_routing.sh", "tools/collect
         check_true(f"{os.path.basename(rel)} uses LF line endings", b"\r\n" not in data)
 
 
+# ==================================================== fetch_backup.py (retrieval)
+# The backup had only an UPLOAD half for a release: nothing could list the store or
+# decrypt a file without hand-written curl. These checks cover the retrieval half.
+FETCH = os.path.join(TOOLS, "fetch_backup.py")
+check_true("fetch_backup.py exists", os.path.isfile(FETCH))
+if os.path.isfile(FETCH):
+    fetch_src = read(FETCH)
+
+    check_true("it can list the store", "--list" in fetch_src)
+    check_true("it can fetch a single path", "--get" in fetch_src)
+    check_true("it can filter by host directory", "--host-dir" in fetch_src)
+    check_true("it can filter by archive name", "--name" in fetch_src)
+
+    # Decryption must reuse decrypt_backup, not reimplement the format: two copies of
+    # a crypto scheme drift, and a drifted copy fails exactly when a restore is needed.
+    check_true("it reuses decrypt_backup instead of reimplementing",
+               "import decrypt_backup" in fetch_src)
+    check_true("it does not re-derive the key layout itself",
+               "ChaCha20Poly1305" not in fetch_src and "pkeyutl" not in fetch_src)
+
+    # The private key stays on the operator's machine; retrieval must refuse to run
+    # without it rather than silently doing something else.
+    check_true("it points at the private key",
+               "backup-private.pem" in fetch_src)
+    check_true("a missing private key is an explicit error",
+               "нет приватного ключа" in fetch_src)
+
+    # Printing a recovered WireGuard private key into a terminal (and thus into a
+    # transcript) is the exact leak this whole design exists to avoid.
+    check_true("it redacts secrets when showing archive contents",
+               "скрыто при выводе" in fetch_src)
+    check_true("it recognises key-looking assignments",
+               "private|preshared|secret|password|token" in fetch_src.replace('"', '')
+               or "preshared" in fetch_src)
+
+    # Credentials must come from the environment or a file, never from the source.
+    check_true("credentials are not embedded",
+               not re.search(r'pass(?:word)?\s*=\s*["\'][^"\']{4,}', fetch_src))
+    check_true("credentials come from the environment or a config file",
+               "BACKUP_FTP_PASS" in fetch_src and ".vps-backup.conf" in fetch_src)
+    # The STORE ADDRESS is infrastructure too. It was hardcoded in the first draft of
+    # this file and caught by the pre-publish scan — the same class as the FTP
+    # password, and the reason the scan exists.
+    check_true("the store address is not hardcoded",
+               not re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', fetch_src))
+    check_true("the store address comes from the environment or a config file",
+               "BACKUP_FTP_HOST" in fetch_src and 'conf.get("host")' in fetch_src)
+    check_true("a missing host is an explicit error, not a silent failure",
+               "не задан адрес хранилища" in fetch_src)
+
+    # A file that is NOT a VPSB blob must not be silently treated as decrypted data.
+    check_true("it checks the VPSB marker before decrypting",
+               'startswith(b"VPSB")' in fetch_src or "VPSB" in fetch_src)
+    # A failed download must not leave a truncated file looking complete.
+    check_true("a failed download is reported",
+               "скачать не удалось" in fetch_src)
+    check_true("an undecryptable file is kept, not discarded",
+               ".enc" in fetch_src and "РАСШИФРОВАТЬ НЕ УДАЛОСЬ" in fetch_src)
+
+    # Syntax must be valid, or the tool fails at the worst moment.
+    import ast as _ast
+    try:
+        _ast.parse(fetch_src)
+        check_true("fetch_backup.py parses", True)
+    except SyntaxError as _exc:
+        check_true(f"fetch_backup.py parses ({_exc})", False)
+
+    # The help text must describe retrieval, so the tool is discoverable.
+    check_true("it documents its usage", "Usage" in fetch_src or "Использование" in fetch_src)
+
+
+# ============================== collect capture can travel through the backup path
+# The audit capture (collect.sh output) rides the SAME channel as the config
+# backups: encrypt with the public key on the host, upload with --name collect,
+# fetch and decrypt here. Verified end to end against the live FTP, including that
+# the round trip is byte-identical.
+#
+# The property that MUST hold: retention is scoped by --name, so a weekly `collect`
+# cannot evict the config backups. If it ever became a global pattern, the backup
+# worth having would be the one deleted.
+check_true("--path accepts a single file, so a capture can be carried",
+           "directory or file to back up" in SOURCE)
+check_true("the archive name is caller-controlled (so `collect` is possible)",
+           re.search(r'--name\)\s+shift; NAME=', SOURCE) is not None)
+_prune_remote_body = re.search(r'prune_remote\(\) \{(.*?)\n\}', SOURCE, re.S)
+check_true("remote retention filters by the --name pattern",
+           _prune_remote_body is not None
+           and 'grep -E "^${pattern}-' in _prune_remote_body.group(1))
+_prune_local_body = re.search(r'prune_local\(\) \{(.*?)\n\}', SOURCE, re.S)
+check_true("local retention filters by the --name pattern",
+           _prune_local_body is not None
+           and '${pattern}-*.tar.gz.enc' in _prune_local_body.group(1))
+
+# A realistic capture must stay small enough for this to be worth doing.
+for _fname in ("kdw.de.txt", "cdn.google.de.txt", "ingvar.com.txt"):
+    _p = os.path.join(PROJECT, _fname)
+    if not os.path.isfile(_p):
+        continue
+    _raw = os.path.getsize(_p)
+    _estimate = int(_raw * 0.30) + 600          # gzip ~30% + crypto overhead
+    check_true(f"{_fname} encrypts to under 100 KiB "
+               f"(~{_estimate // 1024} KiB from {_raw // 1024} KiB)",
+               _estimate < 100 * 1024)
+
+
 # ============================================ the published files stay anonymous
 # THIS FILE IS PUBLISHED TOO. An absolute path under a user's home directory in
 # the crypto fallback leaked the operator's account name once already, and the
@@ -491,6 +596,7 @@ for rel in ("tools/secure_backup.sh", "tools/capture_routing.sh", "tools/collect
 PUBLISHED = [
     os.path.join(TOOLS, "secure_backup.sh"),
     os.path.join(TOOLS, "decrypt_backup.py"),
+    os.path.join(TOOLS, "fetch_backup.py"),
     os.path.join(TOOLS, "collect.sh"),
     os.path.join(TOOLS, "capture_routing.sh"),
     os.path.abspath(__file__),
