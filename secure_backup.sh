@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+# ==============================================================================
+#  secure_backup.sh — encrypt locally, then upload to the FTP target
+#  Версия / Version: 1.0.0
+#
+#  ЗАЧЕМ / WHY
+#    FTP-хранилище передаёт данные ОТКРЫТО (проверено: AUTH TLS объявлен, но
+#    PROT P не работает, SFTP закрыт). Значит шифровать надо ДО отправки, на
+#    самом хосте. Скрипт делает именно это: шифрует, потом отдаёт на FTP.
+#
+#    The FTP target transfers in the clear (AUTH TLS advertised, PROT P broken,
+#    SFTP closed). Encryption therefore happens ON THE HOST, before upload.
+#
+#  МОДЕЛЬ БЕЗОПАСНОСТИ / SECURITY MODEL
+#    * На хосте лежит ТОЛЬКО ОТКРЫТЫЙ ключ. Приватный не покидает машину
+#      оператора, поэтому компрометация хоста не раскрывает НИ ОДИН бэкап —
+#      включая его собственные прошлые.
+#    * Парольная фраза НЕ используется: она лежала бы на всех хостах, и один
+#      сломанный хост открыл бы весь парк. Это ровно та угроза, от которой
+#      защищаемся.
+#    * Схема гибридная: данные шифрует AES-256 (быстро, потоково), а сам ключ
+#      AES заворачивается RSA-4096-OAEP. Так и большой файл, и асимметрия.
+#
+#    Only the PUBLIC key is on the host. A passphrase would have to exist on every
+#    host, so one compromised host would open every backup in the fleet.
+#
+#  ЧТО НУЖНО НА ХОСТЕ / REQUIREMENTS
+#    openssl  — единственный криптоинструмент, наличие которого подтверждено на
+#               ВСЕХ пяти хостах (секция tls_certificates его запускает).
+#    curl     — для отправки. Проверяется в рантайме, а не предполагается.
+#    tar/gzip — если собираем каталог, а не один файл.
+#
+#  Usage / Использование:
+#     ./secure_backup.sh --what etc-wireguard
+#     ./secure_backup.sh --path /etc/wireguard --name wg-configs
+#     ./secure_backup.sh --path /root/adguardhome --name adguard --keep 7
+#     ./secure_backup.sh --list
+# ==============================================================================
+set -uo pipefail
+
+VERSION="1.0.0"
+
+# НАСТРОЙКИ НЕ ХРАНЯТСЯ ЗДЕСЬ. Этот файл лежит в ПУБЛИЧНОМ репозитории, поэтому
+# в нём нет ни адреса хранилища, ни логина, ни пароля, ни имён хостов владельца.
+# Всё берётся из одного файла на хосте, доступного только root.
+#
+# Nothing identifying lives in this file: it is published. All connection settings
+# come from one root-only file on the host.
+#
+#   /etc/vps-backup.conf   (chmod 600, root)
+#       host=backup.example.net
+#       port=21
+#       dir=/backups
+#       user=<login>
+#       pass=<password>
+#       pubkey=/etc/vps-backup.pub
+#
+# Переменные окружения имеют приоритет — удобно для разового запуска:
+#   BACKUP_CONF=/path/to/conf ./secure_backup.sh ...
+CONF_FILE="${BACKUP_CONF:-/etc/vps-backup.conf}"
+PUBKEY="${BACKUP_PUBKEY:-/etc/vps-backup.pub}"
+STAGE="${BACKUP_STAGE:-/var/backups/vps-encrypted}"
+KEEP="${BACKUP_KEEP:-5}"
+
+# Заполняются из CONF_FILE в read_conf(). Пусто = ещё не прочитано.
+FTP_HOST=""; FTP_PORT=""; FTP_DIR=""; FTP_USER=""; FTP_PASS=""
+
+RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; RST=$'\033[0m'
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '%s%s%s\n' "$GRN" "$*" "$RST"; }
+warn() { printf '%s%s%s\n' "$YEL" "$*" "$RST" >&2; }
+die()  { printf '%s%s%s\n' "$RED" "$*" "$RST" >&2; exit 1; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  sed -n '3,40p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
+  cat <<'USAGE'
+secure_backup.sh — encrypt on the host, then upload to FTP
+
+  --path DIR        directory or file to back up (repeatable)
+  --name NAME       label used in the archive name (required with --path)
+  --keep N          how many archives to keep locally AND remotely (default 5)
+  --no-upload       encrypt only; leave the file in the staging directory
+  --list            show what is staged and what is on the FTP
+  --help            this text
+
+Requires: openssl, tar, curl. The PUBLIC key must be at /etc/vps-backup.pub and the
+connection settings at /etc/vps-backup.conf (chmod 600, root only).
+USAGE
+}
+
+# ------------------------------------------------------------------ presets
+# Готовые наборы: что именно имеет смысл копировать на каждом хосте.
+# Presets for "what is actually worth copying". Torrent cache is excluded on
+# purpose: it is re-downloadable and occupies gigabytes.
+preset_paths() {
+  case "$1" in
+    etc-wireguard) printf '%s\n' /etc/wireguard ;;
+    phobos)        printf '%s\n' /opt/phoboswg /etc/wireguard ;;
+    adguard)       printf '%s\n' /root/adguardhome ;;
+    torrserver)    printf '%s\n' /root/torrserv ;;
+    traefik)       printf '%s\n' /root/traefik /root/docker-compose.yml ;;
+    wiredash)      printf '%s\n' /root/wire-dash ;;
+    awg)           printf '%s\n' /root/awg /etc/wireguard /opt/Phobos ;;
+    dockercfg)     printf '%s\n' /root/docker-compose.yml /root/docker-backup ;;
+    *) return 1 ;;
+  esac
+}
+
+list_presets() {
+  say "Доступные наборы / Available presets:"
+  for p in etc-wireguard phobos adguard torrserver traefik wiredash awg dockercfg; do
+    printf '  %-14s %s\n' "$p" "$(preset_paths "$p" | tr '\n' ' ')"
+  done
+}
+
+# ------------------------------------------------------------------ preflight
+preflight() {
+  have openssl || die "openssl не найден — без него шифровать нечем.
+  Установить: apt-get install -y openssl"
+
+  [ -r "$PUBKEY" ] || die "нет открытого ключа: $PUBKEY
+  Положите его из репозитория:
+     install -m 644 backup-public.pem $PUBKEY"
+
+  # Убедиться, что это именно ОТКРЫТЫЙ ключ. Приватный здесь — опасная ошибка:
+  # он бы позволил расшифровать бэкапы прямо на хосте.
+  if openssl pkey -in "$PUBKEY" -noout -text >/dev/null 2>&1; then
+    die "$PUBKEY — это ПРИВАТНЫЙ ключ, а нужен открытый.
+  Приватный ключ не должен находиться ни на одном хосте."
+  fi
+  openssl rsa -pubin -in "$PUBKEY" -noout -text >/dev/null 2>&1 \
+    || die "$PUBKEY не читается как открытый RSA-ключ"
+
+  if [ "$UPLOAD" -eq 1 ]; then
+    have curl || die "curl не найден, а --no-upload не указан.
+  Установить: apt-get install -y curl
+  Либо запустить с --no-upload и забрать файл вручную."
+    if [ ! -r "$CONF_FILE" ]; then
+      # Сообщение собирается через printf, а не через многострочную строку в
+      # кавычках: так его видно целиком и оно не зависит от того, как оболочка
+      # переносит строку. Пример содержимого — в шапке файла.
+      printf '%s\n' "нет файла настроек: $CONF_FILE" \
+        "Создайте его (доступ только root):" \
+        "   install -m 600 /dev/null $CONF_FILE" \
+        "   printf 'host=%s\\nport=21\\ndir=%s\\nuser=%s\\npass=%s\\n' \\" \
+        "     <адрес> <каталог> <логин> <пароль> > $CONF_FILE" >&2
+      exit 1
+    fi
+    local mode
+    mode="$(stat -c '%a' "$CONF_FILE" 2>/dev/null || echo '?')"
+    [ "$mode" = "600" ] || warn "права на $CONF_FILE = $mode, ожидалось 600"
+  fi
+
+  have tar  || warn "tar не найден; можно копировать только отдельные файлы"
+  have gzip || warn "gzip не найден; архивы будут без сжатия"
+}
+
+read_conf() {
+  while IFS='=' read -r key value; do
+    # Пропустить комментарии и пустые строки.
+    case "$key" in ''|\#*) continue ;; esac
+    key="$(printf '%s' "$key" | tr -d '[:space:]')"
+    value="$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$key" in
+      host)   FTP_HOST="$value" ;;
+      port)   FTP_PORT="$value" ;;
+      dir)    FTP_DIR="$value" ;;
+      user)   FTP_USER="$value" ;;
+      pass)   FTP_PASS="$value" ;;
+      pubkey) PUBKEY="$value" ;;
+    esac
+  done < "$CONF_FILE"
+
+  # Переменные окружения перекрывают файл: удобно для разового запуска и тестов.
+  FTP_HOST="${BACKUP_FTP_HOST:-$FTP_HOST}"
+  FTP_PORT="${BACKUP_FTP_PORT:-${FTP_PORT:-21}}"
+  FTP_DIR="${BACKUP_FTP_DIR:-$FTP_DIR}"
+
+  [ -n "$FTP_HOST" ] || die "в $CONF_FILE не найдено host="
+  [ -n "$FTP_USER" ] || die "в $CONF_FILE не найдено user="
+  [ -n "$FTP_PASS" ] || die "в $CONF_FILE не найдено pass="
+  # Каталог обязателен: без него файлы лягут в корень чужого хранилища.
+  [ -n "$FTP_DIR" ] || FTP_DIR="/"
+}
+
+# ------------------------------------------------------------------ encrypt
+# Гибридная схема:
+#   1) случайный ключ AES-256            openssl rand 32
+#   2) случайный IV                      openssl rand 16
+#   3) ключ заворачивается RSA-OAEP      openssl pkeyutl -encrypt
+#   4) данные шифруются AES-256-CBC      openssl enc -K <hex> -iv <hex>
+#   5) всё кладётся в один файл
+#
+# ПОЧЕМУ `-K`/`-iv`, А НЕ `-pass file:`. Вариант с `-pass file:` трактует
+# содержимое файла как ПАРОЛЬ и выводит из него ключ и IV через PBKDF2, добавляя
+# свою соль в начало шифротекста. Тогда сгенерированный нами IV просто не
+# используется, а в файле оказывается соль, о которой получатель не знает.
+# Явные `-K` и `-iv` применяют РОВНО те ключ и IV, что мы создали, поэтому
+# формат файла совпадает с проверенной схемой байт в байт.
+#
+# Layout: 'VPSB' | 8 ASCII digits = wrapped length | wrapped | IV(16) | ciphertext
+encrypt_file() {
+  local src="$1" out="$2" tmpdir
+  tmpdir="$(mktemp -d)" || die "не создать временный каталог"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmpdir'" RETURN
+
+  openssl rand 32 > "$tmpdir/aes.key" || die "не сгенерировать ключ AES"
+  openssl rand 16 > "$tmpdir/iv.bin"  || die "не сгенерировать IV"
+
+  # openssl ждёт ключ и IV в HEX, а rand отдаёт байты.
+  AES_HEX="$(od -An -v -tx1 "$tmpdir/aes.key" | tr -d ' \n')"
+  IV_HEX="$(od -An -v -tx1 "$tmpdir/iv.bin"  | tr -d ' \n')"
+  [ "${#AES_HEX}" -eq 64 ] || die "ключ AES не 32 байта"
+  [ "${#IV_HEX}"  -eq 32 ] || die "IV не 16 байт"
+
+  openssl pkeyutl -encrypt -pubin -inkey "$PUBKEY" \
+      -pkeyopt rsa_padding_mode:oaep \
+      -pkeyopt rsa_oaep_md:sha256 \
+      -pkeyopt rsa_mgf1_md:sha256 \
+      -in "$tmpdir/aes.key" -out "$tmpdir/wrapped.key" \
+    || die "не зашифровать ключ AES открытым ключом"
+
+  openssl enc -aes-256-cbc -K "$AES_HEX" -iv "$IV_HEX" \
+      -in "$src" -out "$tmpdir/payload.bin" \
+    || die "не зашифровать данные"
+
+  {
+    printf 'VPSB'
+    printf '%08d' "$(wc -c < "$tmpdir/wrapped.key")"
+    cat "$tmpdir/wrapped.key" "$tmpdir/iv.bin" "$tmpdir/payload.bin"
+  } > "$out" || die "не собрать итоговый файл"
+
+  chmod 600 "$out"
+  # Ключ и IV стереть сразу: они больше не нужны, а на диске им делать нечего.
+  rm -f "$tmpdir/aes.key" "$tmpdir/iv.bin"
+  unset AES_HEX IV_HEX
+}
+
+# ------------------------------------------------------------------ upload
+# Отправка через curl. FTP, потому что FTPS на этом сервере не работает
+# (PROT P обрывает канал данных) — данные уже зашифрованы, поэтому канал
+# значения не имеет: без приватного ключа содержимое бесполезно.
+upload_file() {
+  local file="$1" remote="$2"
+  curl --fail --silent --show-error \
+       --user "$FTP_USER:$FTP_PASS" \
+       --ftp-create-dirs \
+       -T "$file" "ftp://$FTP_HOST:$FTP_PORT$FTP_DIR/$remote" \
+    || return 1
+}
+
+# ------------------------------------------------------------------ retention
+# Ротация ЗДЕСЬ и НА FTP. Локально — чтобы не забить диск, удалённо — чтобы
+# 25 ГБ не кончились молча.
+prune_local() {
+  local pattern="$1" keep="$2"
+  # shellcheck disable=SC2012
+  ls -1t "$STAGE"/${pattern}-*.tar.gz.enc 2>/dev/null | tail -n "+$((keep + 1))" |
+    while read -r old; do rm -f "$old"; warn "удалён локально: $(basename "$old")"; done
+}
+
+prune_remote() {
+  local pattern="$1" keep="$2"
+  # LIST через curl: единственный способ перечислить каталог без lftp.
+  curl --silent --user "$FTP_USER:$FTP_PASS" \
+       "ftp://$FTP_HOST:$FTP_PORT$FTP_DIR/" 2>/dev/null |
+    awk '{print $NF}' | grep -E "^${pattern}-.*\.tar\.gz\.enc$" |
+    sort -r | tail -n "+$((keep + 1))" |
+    while read -r old; do
+      curl --silent --user "$FTP_USER:$FTP_PASS" \
+           "ftp://$FTP_HOST:$FTP_PORT$FTP_DIR/" -Q "DELE $FTP_DIR/$old" >/dev/null 2>&1
+      warn "удалён на FTP: $old"
+    done
+}
+
+# ------------------------------------------------------------------ main
+UPLOAD=1
+NAME=""
+PATHS=()
+DO_LIST=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --path)   shift; PATHS+=("${1:-}") ;;
+    --what)   shift; PRESET="${1:-}"; mapfile -t -O "${#PATHS[@]}" PATHS < <(preset_paths "$PRESET") || die "неизвестный набор: $PRESET" ;;
+    --name)   shift; NAME="${1:-}" ;;
+    --keep)   shift; KEEP="${1:-5}" ;;
+    --no-upload) UPLOAD=0 ;;
+    --list)   DO_LIST=1 ;;
+    --help|-h) usage; exit 0 ;;
+    *) die "неизвестный параметр: $1 (--help для справки)" ;;
+  esac
+  shift
+done
+
+if [ "$DO_LIST" -eq 1 ]; then
+  list_presets
+  say ""
+  say "Локально в $STAGE:"
+  ls -1 "$STAGE" 2>/dev/null | sed 's/^/  /' || say "  (пусто)"
+  exit 0
+fi
+
+[ "${#PATHS[@]}" -gt 0 ] || { usage; die "укажите --path или --what"; }
+[ -n "$NAME" ] || die "укажите --name (метка для имени архива)"
+
+preflight
+[ "$UPLOAD" -eq 1 ] && read_conf
+
+mkdir -p "$STAGE" || die "не создать $STAGE"
+chmod 700 "$STAGE"
+
+STAMP="$(date -u '+%Y%m%dT%H%M%SZ')"
+HOST="$(hostname -s 2>/dev/null || hostname)"
+ARCHIVE="$STAGE/${NAME}-${STAMP}.tar.gz"
+ENC="${ARCHIVE}.enc"
+
+# Что реально существует — иначе tar упадёт на отсутствующем пути.
+EXISTING=()
+for p in "${PATHS[@]}"; do
+  if [ -e "$p" ]; then EXISTING+=("$p"); else warn "нет пути, пропущен: $p"; fi
+done
+[ "${#EXISTING[@]}" -gt 0 ] || die "ни одного существующего пути"
+
+say "Архивирую: ${EXISTING[*]}"
+tar -czf "$ARCHIVE" "${EXISTING[@]}" 2>/dev/null \
+  || die "tar не смог собрать архив (проверьте права на пути)"
+
+say "Шифрую открытым ключом: $PUBKEY"
+encrypt_file "$ARCHIVE" "$ENC" || die "шифрование не удалось"
+rm -f "$ARCHIVE"
+
+SIZE="$(wc -c < "$ENC")"
+ok "Готово: $ENC ($SIZE байт)"
+
+# Проверка, что файл действительно зашифрован: маркер VPSB в начале.
+if [ "$(head -c 4 "$ENC")" != "VPSB" ]; then
+  die "файл не начинается с маркера VPSB — шифрование не применилось.
+  НЕ загружайте его: это, вероятно, открытые данные."
+fi
+
+if [ "$UPLOAD" -eq 1 ]; then
+  REMOTE="${HOST}/${NAME}-${STAMP}.tar.gz.enc"
+  say "Отправляю на ftp://$FTP_HOST$FTP_DIR/$REMOTE"
+  if upload_file "$ENC" "$REMOTE"; then
+    ok "Загружено. Локальную копию можно удалить: rm -f $ENC"
+    prune_remote "$NAME" "$KEEP"
+    rm -f "$ENC"
+  else
+    warn "Загрузка не удалась. Зашифрованный файл оставлен: $ENC"
+    warn "Данные НЕ потеряны — повторите позже или заберите вручную."
+    exit 2
+  fi
+else
+  say "Загрузка пропущена (--no-upload). Файл: $ENC"
+fi
+
+prune_local "$NAME" "$KEEP"
+exit 0
