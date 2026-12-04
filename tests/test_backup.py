@@ -274,6 +274,58 @@ check_true("upload and prune use the same host-scoped directory",
            'REMOTE="${HOST}/' in SOURCE and 'remote_dir="$FTP_DIR/$host"' in SOURCE)
 
 
+# ============================================== argument handling (regression)
+# THE BUG THIS PREVENTS: the guard demanded --name unconditionally, so the
+# documented invocation `--what etc-wireguard` exited with "укажите --name". The
+# help text said the name was required "with --path" only — the code and the
+# documentation disagreed, and the shipped command failed on first real use.
+name_guard = re.search(r'if \[ -z "\$NAME" \]; then(.*?)\nfi', SOURCE, re.S)
+check_true("the --name guard is conditional, not unconditional",
+           name_guard is not None)
+if name_guard:
+    body = name_guard.group(1)
+    check_true("--name falls back to the preset name",
+               'NAME="$PRESET"' in body)
+    check_true("--name is still required with --path",
+               'укажите --name' in body)
+check_true("the old unconditional --name die is gone",
+           '[ -n "$NAME" ] || die "укажите --name' not in SOURCE)
+
+# An unknown preset must NAME ITSELF. `mapfile ... < <(preset_paths X) || die`
+# cannot do that: the substitution's status is discarded, mapfile succeeds on
+# empty input, and the user saw "укажите --path или --what" instead.
+check_true("an unknown preset is diagnosed explicitly",
+           'неизвестный набор: %s' in SOURCE)
+check_true("the preset is validated before the list is read",
+           re.search(r'if ! preset_paths "\$PRESET" >/dev/null', SOURCE) is not None)
+# Check EXECUTABLE lines only: `mapfile` is named in the comments that explain why
+# it was removed, and a naive substring test flags those.
+_mapfile_code = [line for line in SOURCE.split("\n")
+                 if "mapfile" in line and not line.lstrip().startswith("#")]
+check(f"bash-only mapfile is not used (found in {_mapfile_code[:1]})",
+      _mapfile_code, [])
+
+# Every flag the parser accepts must appear in the help text, or users cannot
+# discover it. --what was handled but undocumented, which is how this started.
+help_text = re.search(r"cat <<'USAGE'(.*?)USAGE", SOURCE, re.S)
+check_true("the help text is present", help_text is not None)
+if help_text:
+    doc = help_text.group(1)
+    # Check the OPTION LIST specifically, not the whole help block. `--what` also
+    # appears in the Examples section, so scanning everything let a flag be removed
+    # from the list of options and still look documented — the check passed on a
+    # file where `--what PRESET` had been deleted.
+    option_lines = [line for line in doc.split("\n")
+                    if re.match(r'\s+--[a-z-]+', line)]
+    listed = set(re.findall(r'--[a-z-]+', "\n".join(option_lines)))
+    handled = set(re.findall(r'^\s+(--[a-z-]+)\)', SOURCE, re.M))
+    undocumented = sorted(f for f in handled if f not in listed and f != '--help')
+    check(f"every accepted flag is in the option list (missing: {undocumented})",
+          undocumented, [])
+    check_true("the help shows a working --what example",
+               '--what etc-wireguard' in doc)
+
+
 # ==================================================== presets
 # The panel's real data lives in Docker volumes, not in /opt. Backing up only the
 # installer config produced an archive that could not restore anything.
