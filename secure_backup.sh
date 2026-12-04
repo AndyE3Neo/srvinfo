@@ -94,16 +94,38 @@ USAGE
 # Готовые наборы: что именно имеет смысл копировать на каждом хосте.
 # Presets for "what is actually worth copying". Torrent cache is excluded on
 # purpose: it is re-downloadable and occupies gigabytes.
+#
+# ИМЕНОВАННЫЕ ТОМА DOCKER. Данные панелей лежат не в /opt, а в томах Docker —
+# их пути начинаются с /var/lib/docker/volumes/. Копировать только конфиг
+# установщика бессмысленно: ключи WireGuard, база панели и сертификаты живут
+# именно в томах, и без них восстановление невозможно.
+#
+# Имена томов и их принадлежность проверены по аудитам: тома phoboswg_phobos_*
+# принадлежат панели Phobos, root_dockhand_data — панели Dockhand. Конкретные
+# имена хостов здесь не указаны: файл публикуется.
+#
+# NAMED DOCKER VOLUMES: the panel's real data (WireGuard keys, database,
+# certificates) lives in volumes, not in /opt. Backing up the installer config
+# alone would not restore anything. Volume names verified against the audits; host
+# names are deliberately absent because this file is published.
 preset_paths() {
   case "$1" in
     etc-wireguard) printf '%s\n' /etc/wireguard ;;
-    phobos)        printf '%s\n' /opt/phoboswg /etc/wireguard ;;
+    phobos)        printf '%s\n' \
+                     /opt/phoboswg \
+                     /etc/wireguard \
+                     /var/lib/docker/volumes/phoboswg_phobos_etc_wireguard/_data \
+                     /var/lib/docker/volumes/phoboswg_phobos_sqlite_data/_data \
+                     /var/lib/docker/volumes/phoboswg_phobos_certs_data/_data ;;
     adguard)       printf '%s\n' /root/adguardhome ;;
     torrserver)    printf '%s\n' /root/torrserv ;;
     traefik)       printf '%s\n' /root/traefik /root/docker-compose.yml ;;
     wiredash)      printf '%s\n' /root/wire-dash ;;
     awg)           printf '%s\n' /root/awg /etc/wireguard /opt/Phobos ;;
-    dockercfg)     printf '%s\n' /root/docker-compose.yml /root/docker-backup ;;
+    dockercfg)     printf '%s\n' \
+                     /root/docker-compose.yml \
+                     /root/docker-backup \
+                     /var/lib/docker/volumes/root_dockhand_data/_data ;;
     *) return 1 ;;
   esac
 }
@@ -263,16 +285,27 @@ prune_local() {
 }
 
 prune_remote() {
-  local pattern="$1" keep="$2"
+  local host="$1" pattern="$2" keep="$3"
+  # Каждый хост пишет в СВОЙ подкаталог ($FTP_DIR/$host/), поэтому перечислять и
+  # удалять нужно именно там. Раньше здесь стоял $FTP_DIR без подкаталога: LIST
+  # возвращал только имена подкаталогов, ни один файл не совпадал с шаблоном, и
+  # ротация молча не удаляла НИЧЕГО — 25 ГБ кончились бы без предупреждения.
+  #
+  # Each host writes into its OWN subdirectory, so listing and deleting must happen
+  # there. Listing the parent returned only directory names, matched no file, and
+  # retention silently deleted nothing.
+  #
   # LIST через curl: единственный способ перечислить каталог без lftp.
+  local remote_dir="$FTP_DIR/$host"
   curl --silent --user "$FTP_USER:$FTP_PASS" \
-       "ftp://$FTP_HOST:$FTP_PORT$FTP_DIR/" 2>/dev/null |
+       "ftp://$FTP_HOST:$FTP_PORT$remote_dir/" 2>/dev/null |
     awk '{print $NF}' | grep -E "^${pattern}-.*\.tar\.gz\.enc$" |
     sort -r | tail -n "+$((keep + 1))" |
     while read -r old; do
       curl --silent --user "$FTP_USER:$FTP_PASS" \
-           "ftp://$FTP_HOST:$FTP_PORT$FTP_DIR/" -Q "DELE $FTP_DIR/$old" >/dev/null 2>&1
-      warn "удалён на FTP: $old"
+           "ftp://$FTP_HOST:$FTP_PORT$remote_dir/" \
+           -Q "DELE $remote_dir/$old" >/dev/null 2>&1
+      warn "удалён на FTP: $host/$old"
     done
 }
 
@@ -347,7 +380,7 @@ if [ "$UPLOAD" -eq 1 ]; then
   say "Отправляю на ftp://$FTP_HOST$FTP_DIR/$REMOTE"
   if upload_file "$ENC" "$REMOTE"; then
     ok "Загружено. Локальную копию можно удалить: rm -f $ENC"
-    prune_remote "$NAME" "$KEEP"
+    prune_remote "$HOST" "$NAME" "$KEEP"
     rm -f "$ENC"
   else
     warn "Загрузка не удалась. Зашифрованный файл оставлен: $ENC"
