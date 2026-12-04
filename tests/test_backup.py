@@ -1,0 +1,440 @@
+"""Tests for the backup scripts: tools/secure_backup.sh and tools/decrypt_backup.py.
+
+WHY THESE EXIST
+    Retention on the FTP silently deleted nothing for one release: `prune_remote`
+    listed the parent directory (which contains only host subdirectories), matched
+    no archive, and reported success. Nothing failed, nothing warned, and 25 GB
+    would have filled up unnoticed. A test that asserts the LIST PATH CONTAINS THE
+    HOST is what catches that, so the checks below are written against the
+    behaviour, not against the source text.
+
+WHAT CANNOT BE TESTED HERE
+    bash is a broken WSL stub on this machine (E_ACCESSDENIED), so `secure_backup.sh`
+    is never executed. These tests verify:
+      * the encryption/decryption round trip (a Python model of the shell scheme),
+      * the security properties a compromise must not break,
+      * the parameters the script passes to tar/curl/openssl, by parsing the script,
+      * the retention and preset logic by evaluating the extracted definitions.
+    The final confirmation must still happen on a Linux host.
+
+Run:  python tools/tests/test_backup.py
+"""
+
+from __future__ import annotations
+
+import glob
+import io
+import os
+import re
+import shutil
+import sys
+import tarfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.dirname(HERE)
+PROJECT = os.path.dirname(TOOLS)
+sys.path.insert(0, TOOLS)
+
+FAILURES: list[str] = []
+CHECKS = 0
+
+
+def check(label, actual, expected):
+    global CHECKS
+    CHECKS += 1
+    if actual != expected:
+        FAILURES.append(f"{label}: expected {expected!r}, got {actual!r}")
+
+
+def check_true(label, condition):
+    global CHECKS
+    CHECKS += 1
+    if not condition:
+        FAILURES.append(f"{label}: condition is false")
+
+
+def read(path: str) -> str:
+    with io.open(path, encoding="utf-8", errors="replace") as handle:
+        return handle.read()
+
+
+SCRIPT = os.path.join(TOOLS, "secure_backup.sh")
+DECRYPT = os.path.join(TOOLS, "decrypt_backup.py")
+SOURCE = read(SCRIPT)
+
+SCRATCH = os.path.join(HERE, ".scratch-backup")
+shutil.rmtree(SCRATCH, ignore_errors=True)
+os.makedirs(SCRATCH, exist_ok=True)
+
+
+# ============================================================ crypto imports
+def _load_crypto():
+    """The same fallback decrypt_backup.py uses, so tests run on a bare machine."""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        return hashes, serialization, padding, Cipher, algorithms, modes
+    except ImportError:
+        pass
+    # The uv cache location is derived from the environment, never hardcoded: this
+    # file is published, and an absolute path under a user's home would name them.
+    for base in (os.path.expanduser("~/.cache/uv"),
+                 os.path.join(os.environ.get("LOCALAPPDATA", ""), "uv"),
+                 os.path.join(os.environ.get("APPDATA", ""), "uv")):
+        if not base or not os.path.isdir(base):
+            continue
+        for path in glob.glob(os.path.join(base, "cache", "archive-v0", "*")):
+            if path not in sys.path:
+                sys.path.append(path)
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        return hashes, serialization, padding, Cipher, algorithms, modes
+    except ImportError:
+        return None
+
+
+CRYPTO = _load_crypto()
+check_true("the cryptography package is importable (crypto tests need it)",
+           CRYPTO is not None)
+
+PUB_KEY_PATH = os.path.join(PROJECT, "backup-keys", "backup-public.pem")
+PRIV_KEY_PATH = os.path.join(PROJECT, "backup-keys", "backup-private.pem")
+
+check_true("the public key exists and is committed-able", os.path.isfile(PUB_KEY_PATH))
+check_true("the private key exists locally", os.path.isfile(PRIV_KEY_PATH))
+
+# The public key is the one artefact that goes to every host. It must be a PUBLIC
+# key: shipping the private half would let any compromised host read every backup.
+PUB_TEXT = read(PUB_KEY_PATH)
+check_true("public key file holds a PUBLIC key",
+           "BEGIN PUBLIC KEY" in PUB_TEXT and "PRIVATE KEY" not in PUB_TEXT)
+
+
+# ============================================================ encryption model
+def model_encrypt(pub_pem: bytes, payload: bytes) -> bytes:
+    """Exactly what secure_backup.sh does, in Python.
+
+    Layout: 'VPSB' | 8-digit wrapped length | RSA-OAEP(wrapped AES key) | IV | ct
+    """
+    hashes, serialization, padding, Cipher, algorithms, modes = CRYPTO
+    pub = serialization.load_pem_public_key(pub_pem)
+    aes_key = os.urandom(32)
+    iv = os.urandom(16)
+    wrapped = pub.encrypt(aes_key, padding.OAEP(
+        mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+    encryptor = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).encryptor()
+    pad = 16 - (len(payload) % 16)
+    ct = encryptor.update(payload + bytes([pad]) * pad) + encryptor.finalize()
+    return b"VPSB" + b"%08d" % len(wrapped) + wrapped + iv + ct
+
+
+if CRYPTO:
+    import decrypt_backup  # noqa: E402  (needs the crypto path set up first)
+
+    PUB_PEM = open(PUB_KEY_PATH, "rb").read()
+    PRIV_PEM = open(PRIV_KEY_PATH, "rb").read()
+
+    # ---- round trip on a realistic payload ---------------------------------
+    src_dir = os.path.join(SCRATCH, "src")
+    os.makedirs(src_dir, exist_ok=True)
+    secret_file = os.path.join(src_dir, "wg0.conf")
+    SECRET_VALUE = "SECRETMATERIAL123="
+    with io.open(secret_file, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(f"[Interface]\nPrivateKey = {SECRET_VALUE}\nAddress = 10.8.0.2/32\n")
+
+    tar_path = os.path.join(SCRATCH, "payload.tar.gz")
+    with tarfile.open(tar_path, "w:gz") as tar:
+        tar.add(secret_file, arcname="etc/wireguard/wg0.conf")
+    payload = open(tar_path, "rb").read()
+
+    blob = model_encrypt(PUB_PEM, payload)
+
+    check("the blob carries the VPSB magic", blob[:4], b"VPSB")
+    check("the header records the wrapped-key length",
+          int(blob[4:12]), len(blob) - 12 - 16 - (len(payload) + 16 - len(payload) % 16))
+
+    # The secret must not appear in the ciphertext. This is the whole point.
+    check_true("the plaintext secret does NOT appear in the ciphertext",
+               SECRET_VALUE.encode() not in blob)
+
+    recovered = decrypt_backup.decrypt_blob(blob, PRIV_PEM)
+    check("decryption reproduces the original archive byte for byte",
+          recovered, payload)
+
+    # The recovered archive must actually contain the config.
+    with tarfile.open(fileobj=io.BytesIO(recovered), mode="r:gz") as tar:
+        names = tar.getnames()
+    check("the recovered archive contains the config file",
+          names, ["etc/wireguard/wg0.conf"])
+    with tarfile.open(fileobj=io.BytesIO(recovered), mode="r:gz") as tar:
+        content = tar.extractfile(names[0]).read().decode()
+    check_true("the recovered config still holds the private key",
+               SECRET_VALUE in content)
+
+    # ---- the security properties ------------------------------------------
+    # A host holds only the public key. It must not be able to decrypt, or the
+    # whole design collapses: one compromised host would read every backup.
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    _, serialization, _, _, _, _ = CRYPTO
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other_pem = other_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption())
+    try:
+        decrypt_backup.decrypt_blob(blob, other_pem)
+        check_true("a DIFFERENT private key cannot decrypt", False)
+    except ValueError:
+        check_true("a DIFFERENT private key cannot decrypt", True)
+
+    # Tampering must be detected, not silently accepted as corrupt data.
+    tampered = bytearray(blob)
+    tampered[-1] ^= 0x01
+    try:
+        decrypt_backup.decrypt_blob(bytes(tampered), PRIV_PEM)
+        check_true("tampered ciphertext is refused", False)
+    except ValueError:
+        check_true("tampered ciphertext is refused", True)
+
+    # An unencrypted file uploaded by mistake must be rejected with a clear
+    # reason, not treated as data — that mistake would publish a plaintext audit.
+    try:
+        decrypt_backup.decrypt_blob(b"[Interface]\nPrivateKey = oops\n", PRIV_PEM)
+        check_true("an unencrypted file is refused", False)
+    except ValueError as exc:
+        check_true("an unencrypted file is refused", True)
+        check_true("the refusal names the VPSB marker", "VPSB" in str(exc))
+
+    # A truncated download must fail rather than half-decrypt.
+    try:
+        decrypt_backup.decrypt_blob(blob[:len(blob) - 40], PRIV_PEM)
+        check_true("a truncated blob is refused", False)
+    except ValueError:
+        check_true("a truncated blob is refused", True)
+
+    # Every encryption must be unique: a repeated nonce or key would leak.
+    check_true("two encryptions of the same data differ",
+               model_encrypt(PUB_PEM, payload) != model_encrypt(PUB_PEM, payload))
+
+
+# ==================================================== script parameter checks
+# `-pass file:` derives the key from a PASSPHRASE, so the IV we generate would be
+# ignored and an unknown salt would land in the file. The explicit -K/-iv form is
+# what keeps the on-disk layout matching the tested model.
+check_true("encrypt uses explicit -K (not -pass file:)",
+           re.search(r"openssl enc -aes-256-cbc -K ", SOURCE) is not None)
+check_true("encrypt supplies an explicit -iv", "-iv " in SOURCE)
+check_true("the AES key is 32 bytes (AES-256)", "openssl rand 32" in SOURCE)
+check_true("the IV is 16 bytes", "openssl rand 16" in SOURCE)
+
+# Key wrapping must be OAEP-SHA256; PKCS#1 v1.5 is not acceptable here.
+check_true("key wrapping uses OAEP", "rsa_padding_mode:oaep" in SOURCE)
+check_true("key wrapping uses SHA-256", "rsa_oaep_md:sha256" in SOURCE)
+
+# The script must refuse to run if the file at PUBKEY is a PRIVATE key: putting the
+# private key on a host is the one mistake that voids the design.
+check_true("refuses a private key placed as the public key",
+           "ПРИВАТНЫЙ ключ" in SOURCE and "openssl pkey" in SOURCE)
+
+# A file that is not encrypted must never be uploaded.
+check_true("verifies the VPSB marker before uploading", 'head -c 4 "$ENC"' in SOURCE)
+
+# The uploaded name must include the host, or hosts would overwrite each other.
+check_true("the remote path is namespaced by host",
+           'REMOTE="${HOST}/' in SOURCE)
+
+
+# ==================================================== retention (regression)
+# THE BUG THIS PREVENTS: `prune_remote` listed $FTP_DIR (parent) instead of
+# $FTP_DIR/$host. On the real server the parent holds only host subdirectories, so
+# the pattern matched nothing and retention deleted nothing while reporting success.
+prune = re.search(r"prune_remote\(\) \{(.*?)\n\}", SOURCE, re.S)
+check_true("prune_remote is present", prune is not None)
+if prune:
+    body = prune.group(1)
+    check_true("prune_remote takes the host as its first parameter",
+               re.search(r'local host="\$1"', body) is not None)
+    check_true("prune_remote lists the host subdirectory, not the parent",
+               re.search(r'remote_dir="\$FTP_DIR/\$host"', body) is not None)
+    check_true("the DELE command targets the host subdirectory",
+               re.search(r'DELE \$remote_dir/', body) is not None)
+    check_true("prune_remote no longer lists the bare FTP_DIR",
+               not re.search(r'curl[^\n]*"\$FTP_HOST:\$FTP_PORT\$FTP_DIR/"', body))
+    # Retention must be bounded, or a full disk is only a matter of time.
+    check_true("retention keeps a bounded number of archives",
+               "keep" in body and "tail -n" in body)
+
+check_true("main passes the host to prune_remote",
+           'prune_remote "$HOST" "$NAME" "$KEEP"' in SOURCE)
+
+# The upload path and the prune path must agree, or retention can never match.
+check_true("upload and prune use the same host-scoped directory",
+           'REMOTE="${HOST}/' in SOURCE and 'remote_dir="$FTP_DIR/$host"' in SOURCE)
+
+
+# ==================================================== presets
+# The panel's real data lives in Docker volumes, not in /opt. Backing up only the
+# installer config produced an archive that could not restore anything.
+preset_block = re.search(r"preset_paths\(\) \{(.*?)\n\}", SOURCE, re.S)
+check_true("preset_paths is present", preset_block is not None)
+if preset_block:
+    block = preset_block.group(1)
+
+    def preset_args(name: str) -> list:
+        m = re.search(rf"{re.escape(name)}\)\s+printf '%s\\n'(.*?);;", block, re.S)
+        return re.findall(r"(/[\w./-]+)", m.group(1)) if m else []
+
+    REQUIRED_VOLUMES = {
+        "phobos": [
+            "/var/lib/docker/volumes/phoboswg_phobos_etc_wireguard/_data",
+            "/var/lib/docker/volumes/phoboswg_phobos_sqlite_data/_data",
+            "/var/lib/docker/volumes/phoboswg_phobos_certs_data/_data",
+        ],
+        "dockercfg": [
+            "/var/lib/docker/volumes/root_dockhand_data/_data",
+        ],
+    }
+    for name, wanted in REQUIRED_VOLUMES.items():
+        have = preset_args(name)
+        for path in wanted:
+            check_true(f"preset {name} includes {path}", path in have)
+
+    # A preset must point at something, or `--what` would produce an empty archive.
+    for name in ("etc-wireguard", "phobos", "adguard", "torrserver", "traefik",
+                 "wiredash", "awg", "dockercfg"):
+        check_true(f"preset {name} lists at least one path", len(preset_args(name)) > 0)
+
+    # Every preset in the dispatcher must also be advertised, or `--list` lies.
+    listed = re.search(r"for p in ([^;]+); do", SOURCE)
+    advertised = set(listed.group(1).split()) if listed else set()
+    defined = set(re.findall(r"^\s{4}([a-z][\w-]*)\)\s+printf", block, re.M))
+    check("every defined preset is advertised by --list", sorted(defined - advertised), [])
+
+
+# ==================================================== no secrets embedded
+# The repository is PUBLIC. Connection settings must come from the host file.
+#
+# These checks deliberately do NOT name the real values. Writing the FTP password
+# here to assert it is absent would publish it — the test would become the leak.
+# Instead they look for the SHAPE of an embedded secret, while allowing the
+# documentation PLACEHOLDERS the script legitimately prints in its help text
+# (`pass=<пароль>`, `host=<адрес>`): those are templates, not secrets.
+PLACEHOLDER = re.compile(r'^[<«(\[]|[<>{}]|\$\{?[A-Z_]+\}?$|^example\.|'
+                         r'^(?:хост|адрес|каталог|логин|пароль|путь|имя)$', re.I)
+VALUE_RE = r'(?P<val>[^\s"\'`;)]{4,})'
+
+
+def _literal_assignments(pattern: re.Pattern) -> list:
+    """Assignments whose value is a real literal, not a placeholder or variable.
+
+    Excluded, because none of them is an embedded secret:
+      * documentation placeholders (`pass=<пароль>`, `host=<адрес>`),
+      * printf format strings (`pass=%s\\n`) — these PRINT a placeholder,
+      * shell/py variable references (`$VAR`, `${VAR}`).
+    """
+    found = []
+    for match in pattern.finditer(SOURCE):
+        value = match.group('val').strip()
+        if PLACEHOLDER.search(value) or value.startswith(('<', '«')):
+            continue
+        if '%' in value or '\\' in value:      # printf format / escape
+            continue
+        if value.startswith(('$', '"$', "'$")):
+            continue
+        found.append(value[:50])
+    return found
+
+
+SHAPE_CHECKS = [
+    ("no literal FTP URL assignment",
+     re.compile(r'=\s*["\']?ftp://' + VALUE_RE)),
+    ("no literal password assignment",
+     # The name may be PREFIXED or SUFFIXED (`DEFAULT_PASS=`, `PASS_DEFAULT=`), so
+     # the word must be matched as a component of the name: requiring an exact
+     # `pass=` missed `DEFAULT_PASS="..."`.
+     #
+     # The value must be a plain literal. `printf 'pass=%s\n'` is documentation
+     # that PRINTS a placeholder, not an embedded secret, and is excluded by
+     # rejecting values containing a printf conversion or an escape.
+     re.compile(r'(?i)\b[\w-]*(?:pass|passwd|password|secret|token)[\w-]*\s*=\s*'
+                r'["\']?(?P<val>[^\s"\'`;)]{4,})')),
+    ("no literal host/user assignment",
+     re.compile(r'(?i)\b(?:ftp_host|ftp_user|ftp_server|backup_host)\s*=\s*["\']?'
+                + VALUE_RE)),
+    ("no hardcoded public IPv4 literal",
+     re.compile(r'(?<![.\d])(?!(?:0|10|127|255)\.)'
+                r'(?!(?:192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254)\.)'
+                r'(?P<val>(?:\d{1,3}\.){3}\d{1,3})(?![.\d])')),
+    ("no owner domain literal",
+     re.compile(r'(?i)(?P<val>\b[\w-]+\.(?:ru|de|net|org)\b)')),
+]
+for label, pattern in SHAPE_CHECKS:
+    hits = _literal_assignments(pattern)
+    check_true(f"{label} (found {hits[:2]})", not hits)
+
+# If the operator keeps the real values locally (gitignored), verify the script
+# against them too. Absent that file, the shape checks above stand on their own.
+LOCAL_SECRETS = os.path.join(PROJECT, ".secrets", "known-values.txt")
+if os.path.isfile(LOCAL_SECRETS):
+    with io.open(LOCAL_SECRETS, encoding="utf-8", errors="replace") as handle:
+        for value in (line.strip() for line in handle):
+            if value and not value.startswith("#"):
+                check_true("a known local value is not embedded in the script",
+                           value not in SOURCE)
+
+check_true("connection settings are read from a root-only file",
+           'CONF_FILE="${BACKUP_CONF:-/etc/vps-backup.conf}"' in SOURCE)
+check_true("the config file's permissions are checked",
+           'stat -c' in SOURCE and '600' in SOURCE)
+
+
+# ==================================================== line endings
+# A CRLF shell script fails on Linux with a confusing
+# `/usr/bin/env: 'bash\r': No such file or directory`.
+for rel in ("tools/secure_backup.sh", "tools/capture_routing.sh", "tools/collect.sh"):
+    path = os.path.join(PROJECT, rel)
+    if os.path.isfile(path):
+        data = open(path, "rb").read()
+        check_true(f"{os.path.basename(rel)} uses LF line endings", b"\r\n" not in data)
+
+
+# ============================================ the published files stay anonymous
+# THIS FILE IS PUBLISHED TOO. An absolute path under a user's home directory in
+# the crypto fallback leaked the operator's account name once already, and the
+# shell-grep that was supposed to catch it was defeated by quoting. These checks
+# run in Python against the real bytes, so quoting cannot hide anything.
+PUBLISHED = [
+    os.path.join(TOOLS, "secure_backup.sh"),
+    os.path.join(TOOLS, "decrypt_backup.py"),
+    os.path.join(TOOLS, "collect.sh"),
+    os.path.join(TOOLS, "capture_routing.sh"),
+    os.path.abspath(__file__),
+    PUB_KEY_PATH,
+]
+ANON_PATTERNS = [
+    ("an absolute Windows home path", re.compile(r'[A-Za-z]:\\+Users\\+[A-Za-z]')),
+    ("a POSIX home path", re.compile(r'/(?:home|Users)/[A-Za-z][\w.-]*')),
+    ("a personal email address", re.compile(r'\b[\w.+-]+@[\w-]+\.[a-z]{2,}\b', re.I)),
+    ("a hostname of the fleet", re.compile(r'\bvds\d{5,}\b')),
+]
+for path in PUBLISHED:
+    if not os.path.isfile(path):
+        continue
+    body = read(path)
+    name = os.path.basename(path)
+    for label, pattern in ANON_PATTERNS:
+        hits = sorted(set(m.group(0) for m in pattern.finditer(body)))
+        check_true(f"{name}: contains no {label} (found {hits[:2]})", not hits)
+
+
+shutil.rmtree(SCRATCH, ignore_errors=True)
+
+if FAILURES:
+    print(f"FAILED ({len(FAILURES)} of {CHECKS} checks)")
+    for failure in FAILURES:
+        print("  -", failure)
+    sys.exit(1)
+
+print(f"ALL BACKUP TESTS PASSED ({CHECKS} checks)")
