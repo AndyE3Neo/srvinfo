@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""decrypt_backup.py — расшифровать бэкап, созданный tools/secure_backup.sh.
+
+ГДЕ ЭТО ЗАПУСКАЕТСЯ / WHERE THIS RUNS
+    Только на машине оператора. Здесь лежит приватный ключ; на хостах его нет.
+    Ни один VPS не может расшифровать ни свой, ни чужой бэкап.
+
+ЗАЧЕМ ОТДЕЛЬНЫЙ СКРИПТ
+    Утилита `age`/`gpg` на машине оператора отсутствует, а приватный ключ — это
+    обычный RSA-PEM. Python умеет RSA-OAEP и AES-CBC напрямую, поэтому
+    восстановление не зависит от того, что установлено в системе.
+
+ФОРМАТ ФАЙЛА (его пишет secure_backup.sh)
+    'VPSB'                      4 байта, маркер формата
+    '<8 цифр>'                  8 байт ASCII, длина завернутого ключа
+    wrapped key                 RSA-4096-OAEP-SHA256, обычно 512 байт
+    IV                          16 байт, AES-CBC
+    ciphertext                  AES-256-CBC, PKCS#7 padding
+
+Использование:
+    python tools/decrypt_backup.py --key backup-keys/backup-private.pem FILE
+    python tools/decrypt_backup.py --key ... --out ./restored FILE
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import sys
+
+MAGIC = b"VPSB"
+
+
+def _load_crypto():
+    """Import the crypto primitives, tolerating a uv cache path.
+
+    Возвращает модули или завершает работу с понятным сообщением: без них
+    расшифровать нечем, и молча падать нельзя.
+    """
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        return hashes, serialization, padding, Cipher, algorithms, modes
+    except ImportError:
+        pass
+    # Fallback: a uv cache may hold the wheel without it being installed.
+    import glob
+    for base in (os.path.expanduser("~/.cache/uv"),
+                 os.path.join(os.environ.get("LOCALAPPDATA", ""), "uv")):
+        if not base:
+            continue
+        for path in glob.glob(os.path.join(base, "cache", "archive-v0", "*")):
+            if path not in sys.path:
+                sys.path.append(path)
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        return hashes, serialization, padding, Cipher, algorithms, modes
+    except ImportError as exc:
+        sys.exit(f"Нужен пакет `cryptography`: {exc}\n"
+                 f"Установить: pip install cryptography")
+
+
+def decrypt_blob(blob: bytes, private_pem: bytes) -> bytes:
+    """Расшифровать один файл. Бросает ValueError с понятной причиной."""
+    hashes, serialization, padding, Cipher, algorithms, modes = _load_crypto()
+
+    if not blob.startswith(MAGIC):
+        raise ValueError(
+            "файл не начинается с VPSB — это не бэкап от secure_backup.sh. "
+            "Если данные не зашифрованы, НЕ загружайте их никуда.")
+
+    try:
+        claimed = int(blob[4:12])
+    except ValueError:
+        raise ValueError("повреждён заголовок: длина ключа не читается")
+
+    start = 12
+    wrapped = blob[start:start + claimed]
+    iv = blob[start + claimed:start + claimed + 16]
+    ciphertext = blob[start + claimed + 16:]
+
+    if len(wrapped) != claimed:
+        raise ValueError(f"файл обрезан: ожидалось {claimed} байт ключа, "
+                         f"найдено {len(wrapped)}")
+    if len(iv) != 16:
+        raise ValueError(f"IV повреждён: {len(iv)} байт вместо 16")
+
+    key = serialization.load_pem_private_key(private_pem, password=None)
+    try:
+        aes_key = key.decrypt(
+            wrapped,
+            padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
+                         algorithm=hashes.SHA256(), label=None))
+    except Exception as exc:
+        raise ValueError(
+            f"ключ AES не разворачивается: {type(exc).__name__}. "
+            f"Либо это не тот приватный ключ, либо файл изменён. "
+            f"Подмена данных тоже даёт эту ошибку — так и задумано.") from exc
+
+    decryptor = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).decryptor()
+    padded = decryptor.update(ciphertext) + decryptor.finalize()
+    if not padded:
+        return b""
+    pad = padded[-1]
+    if pad < 1 or pad > 16 or padded[-pad:] != bytes([pad]) * pad:
+        raise ValueError("неверный padding: ключ подошёл, но данные повреждены")
+    return padded[:-pad]
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Расшифровать бэкап, созданный tools/secure_backup.sh.")
+    parser.add_argument("archive", help="файл .tar.gz.enc")
+    parser.add_argument("--key", required=True, help="приватный ключ PEM")
+    parser.add_argument("--out", help="куда записать (по умолчанию — stdout)")
+    parser.add_argument("--list", action="store_true",
+                        help="только показать содержимое tar, не распаковывая")
+    args = parser.parse_args(argv)
+
+    if not os.path.isfile(args.archive):
+        sys.exit(f"нет файла: {args.archive}")
+    if not os.path.isfile(args.key):
+        sys.exit(f"нет приватного ключа: {args.key}")
+
+    with open(args.key, "rb") as fh:
+        private_pem = fh.read()
+    with open(args.archive, "rb") as fh:
+        blob = fh.read()
+
+    try:
+        plain = decrypt_blob(blob, private_pem)
+    except ValueError as exc:
+        sys.exit(f"Не удалось расшифровать: {exc}")
+
+    sys.stderr.write(
+        f"Расшифровано {len(plain)} байт "
+        f"(sha256 {hashlib.sha256(plain).hexdigest()[:16]})\n")
+
+    if args.list:
+        import io
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
+            for member in tar.getmembers():
+                sys.stdout.write(f"{member.size:>10}  {member.name}\n")
+        return 0
+
+    if args.out:
+        with open(args.out, "wb") as fh:
+            fh.write(plain)
+        sys.stderr.write(f"Записано: {args.out}\n")
+    else:
+        sys.stdout.buffer.write(plain)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
