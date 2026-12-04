@@ -38,7 +38,7 @@
 # ==============================================================================
 set -uo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 # НАСТРОЙКИ НЕ ХРАНЯТСЯ ЗДЕСЬ. Этот файл лежит в ПУБЛИЧНОМ репозитории, поэтому
 # в нём нет ни адреса хранилища, ни логина, ни пароля, ни имён хостов владельца.
@@ -306,15 +306,30 @@ prune_remote() {
   #
   # LIST через curl: единственный способ перечислить каталог без lftp.
   local remote_dir="$FTP_DIR/$host"
+  # Двойной слэш при dir=/ («//kdw») FTP принимает и для LIST, и для DELE —
+  # проверено на сервере. Всё же схлопываем его: путь вида «//kdw» выглядит
+  # ошибкой в логе и в чужом FTP-клиенте, а смысла не несёт.
+  case "$remote_dir" in //*) remote_dir="${remote_dir#/}" ;; esac
+
   curl --silent --user "$FTP_USER:$FTP_PASS" \
        "ftp://$FTP_HOST:$FTP_PORT$remote_dir/" 2>/dev/null |
     awk '{print $NF}' | grep -E "^${pattern}-.*\.tar\.gz\.enc$" |
     sort -r | tail -n "+$((keep + 1))" |
     while read -r old; do
-      curl --silent --user "$FTP_USER:$FTP_PASS" \
-           "ftp://$FTP_HOST:$FTP_PORT$remote_dir/" \
-           -Q "DELE $remote_dir/$old" >/dev/null 2>&1
-      warn "удалён на FTP: $host/$old"
+      # Статус проверяется. Раньше curl был с `>/dev/null 2>&1` без проверки, и
+      # ЛЮБАЯ ошибка удаления всё равно печатала «удалён на FTP» — то есть об
+      # отказе ротации никто бы не узнал, пока диск не кончится.
+      #
+      # The status is checked. Previously the curl call discarded its output and its
+      # exit code, so ANY failed delete still printed "удалён на FTP" — retention
+      # could stop working and report success until the disk filled.
+      if curl --silent --show-error --user "$FTP_USER:$FTP_PASS" \
+              "ftp://$FTP_HOST:$FTP_PORT$remote_dir/" \
+              -Q "DELE $remote_dir/$old" >/dev/null 2>&1; then
+        warn "удалён на FTP: $host/$old"
+      else
+        warn "НЕ УДАЛОСЬ удалить на FTP: $host/$old — проверьте место вручную"
+      fi
     done
 }
 
