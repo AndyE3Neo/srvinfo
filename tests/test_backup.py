@@ -273,6 +273,37 @@ check_true("main passes the host to prune_remote",
 check_true("upload and prune use the same host-scoped directory",
            'REMOTE="${HOST}/' in SOURCE and 'remote_dir="$FTP_DIR/$host"' in SOURCE)
 
+# A doubled slash: with `dir=/` the path becomes "//kdw". The FTP server accepts it
+# for LIST and DELE (verified live), but it reads as a mistake in logs and clients,
+# so it is collapsed.
+check_true("a doubled slash after the FTP root is collapsed",
+           re.search(r'case "\$remote_dir" in //\*\)\s*remote_dir="\$\{remote_dir#/\}"',
+                     SOURCE) is not None)
+
+# A FAILED delete must not be reported as success. The call previously discarded
+# both its output and its exit status, so retention could stop working silently
+# until the disk filled.
+dele_guard = re.search(r'if curl[^;]*?-Q "DELE \$remote_dir/\$old"[^;]*; then(.*?)else(.*?)fi',
+                       SOURCE, re.S)
+check_true("the DELE call is guarded by its exit status", dele_guard is not None)
+if dele_guard:
+    check_true("a successful delete is reported",
+               'удалён на FTP' in dele_guard.group(1))
+    check_true("a FAILED delete is reported as a failure",
+               'НЕ УДАЛОСЬ' in dele_guard.group(2))
+# No unguarded DELE may remain anywhere. The `-Q` sits on a CONTINUATION line of a
+# multi-line curl call, so the guard is found by looking backwards for the opening
+# `if curl`, not by testing the line that carries `-Q`.
+_lines = SOURCE.split("\n")
+_unguarded = []
+for _i, _line in enumerate(_lines):
+    if "-Q \"DELE" not in _line:
+        continue
+    _back = "\n".join(_lines[max(0, _i - 3):_i])
+    if "if curl" not in _back:
+        _unguarded.append(_line.strip())
+check(f"every DELE goes through the guard (found {_unguarded[:1]})", _unguarded, [])
+
 
 # ============================================== argument handling (regression)
 # THE BUG THIS PREVENTS: the guard demanded --name unconditionally, so the
