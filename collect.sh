@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  collect.sh — VPS documentation collector / сборщик данных для документации
-#  Version: 2.2.0
+#  Version: 2.3.0
 #
 #  Derived from AndyE3Neo/srvinfo audit.sh (same information backbone), with:
 #    * structured section markers      -> machine-parseable output
@@ -35,7 +35,7 @@
 # ==============================================================================
 set -o pipefail
 
-VERSION="2.2.0"
+VERSION="2.3.0"
 LABEL=""
 OUTFILE=""
 REDACT=1
@@ -177,10 +177,21 @@ run_if net_dns       cat        cat /etc/resolv.conf
 # capture_routing.sh does the deep capture. It is called only when present, so
 # collect.sh still works as a standalone file fetched from GitHub with no repo
 # around it.
+# ВАЖНО ПРО run_if: он делает `shift 2`, поэтому КОМАНДА должна начинаться с
+# исполняемой программы. `run_if NAME sh -c '...'` съедает `sh` как имя
+# проверяемого инструмента, и дальше выполняется `-c '...'` — то есть bash ищет
+# команду с именем `-c` и получает 127. Раздел молча падал на всех пяти хостах.
+#
+# NB about run_if: it does `shift 2`, so the COMMAND must start with the program to
+# run. `run_if NAME sh -c '...'` consumes `sh` as the tool name and then executes
+# `-c '...'`, so bash looks for a command literally named `-c` and exits 127. The
+# section failed silently on all five hosts.
+#
+# Поэтому третий аргумент — настоящая команда, а инструмент называется отдельно.
 run_if net_rules     ip         ip rule show
-run_if net_tables    sh         -c 'for t in $(ip route show table all 2>/dev/null | grep -oE "table [a-z0-9]+" | awk "{print \$2}" | sort -u); do echo "--- table $t"; ip route show table "$t" 2>/dev/null; done'
-run_if net_ipsets    sh         -c 'command -v ipset >/dev/null 2>&1 && { ipset list -n; echo "--- membership counts"; for s in $(ipset list -n); do printf "%s: %s entries\n" "$s" "$(ipset list "$s" 2>/dev/null | grep -cE "^[0-9]")"; done; } || echo "[ipset not installed]"'
-run_if net_fwmarks   sh         -c 'command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -iE "mark|fwmark" | head -n 40 || echo "[nft not available]"'
+run_if net_tables    ip         ip route show table all
+run_if net_ipsets    ipset      sh -c 'ipset list -n; echo "--- membership counts"; for s in $(ipset list -n); do printf "%s: %s entries\n" "$s" "$(ipset list "$s" 2>/dev/null | grep -cE "^[0-9]")"; done'
+run_if net_fwmarks   nft        sh -c 'nft list ruleset 2>/dev/null | grep -iE "mark|fwmark" | head -n 40'
 if [ -r /usr/local/bin/capture_routing.sh ]; then
   run routing_capture /usr/local/bin/capture_routing.sh --stdout
 elif [ -r /root/capture_routing.sh ]; then
