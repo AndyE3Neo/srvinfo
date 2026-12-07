@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  secure_backup.sh — encrypt locally, then upload to the FTP target
-#  Версия / Version: 1.0.0
+#  Версия / Version: 1.4.0
 #
 #  ЗАЧЕМ / WHY
 #    FTP-хранилище передаёт данные ОТКРЫТО (проверено: AUTH TLS объявлен, но
@@ -38,7 +38,7 @@
 # ==============================================================================
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 # НАСТРОЙКИ НЕ ХРАНЯТСЯ ЗДЕСЬ. Этот файл лежит в ПУБЛИЧНОМ репозитории, поэтому
 # в нём нет ни адреса хранилища, ни логина, ни пароля, ни имён хостов владельца.
@@ -217,12 +217,25 @@ read_conf() {
 }
 
 # ------------------------------------------------------------------ encrypt
-# Гибридная схема:
-#   1) случайный ключ AES-256            openssl rand 32
-#   2) случайный IV                      openssl rand 16
-#   3) ключ заворачивается RSA-OAEP      openssl pkeyutl -encrypt
-#   4) данные шифруются AES-256-CBC      openssl enc -K <hex> -iv <hex>
-#   5) всё кладётся в один файл
+# Гибридная схема с АУТЕНТИФИКАЦИЕЙ (encrypt-then-MAC):
+#   1) случайный мастер-секрет 64 байта   openssl rand 64
+#      -> первые 32 байта = ключ AES-256, последние 32 = ключ HMAC-SHA256
+#   2) случайный IV                       openssl rand 16
+#   3) мастер-секрет заворачивается RSA-OAEP-SHA256
+#   4) данные шифруются AES-256-CBC       openssl enc -K <hex> -iv <hex>
+#   5) по всему заголовку и шифротексту считается HMAC-SHA256, и его 32 байта
+#      дописываются В КОНЕЦ файла
+#
+# ЗАЧЕМ HMAC. AES-CBC сам по себе не аутентифицирует: произвольная порча
+# шифротекста не обнаруживается, а ошибки padding в некоторых реализациях
+# превращаются в padding-oracle. Файлы едут через ОТКРЫТЫЙ FTP, поэтому
+# подмена по дороге — реальный сценарий. HMAC считается ДО расшифровки, так что
+# повреждённый файл отвергается, не доходя до AES.
+#
+# WHY HMAC. AES-CBC alone does not authenticate: arbitrary ciphertext damage goes
+# undetected, and padding errors can become a padding oracle. These files cross
+# plain FTP, so in-transit tampering is a real scenario. The tag is verified BEFORE
+# decryption, so a tampered file never reaches AES.
 #
 # ПОЧЕМУ `-K`/`-iv`, А НЕ `-pass file:`. Вариант с `-pass file:` трактует
 # содержимое файла как ПАРОЛЬ и выводит из него ключ и IV через PBKDF2, добавляя
@@ -231,43 +244,72 @@ read_conf() {
 # Явные `-K` и `-iv` применяют РОВНО те ключ и IV, что мы создали, поэтому
 # формат файла совпадает с проверенной схемой байт в байт.
 #
-# Layout: 'VPSB' | 8 ASCII digits = wrapped length | wrapped | IV(16) | ciphertext
+# Layout v2:
+#   'VPSB' | 8 ASCII digits = wrapped length | wrapped | IV(16) | ciphertext
+#         | HMAC-SHA256 tag (32)
+#
+# Совместимость: v1 (ключ 32 байта, без тега) читается decrypt_backup.py — там
+# нет тега, и это распознаётся по длине развёрнутого ключа.
 encrypt_file() {
   local src="$1" out="$2" tmpdir
   tmpdir="$(mktemp -d)" || die "не создать временный каталог"
+  # Уборка и по RETURN, и по EXIT. Один RETURN не срабатывает, когда die()
+  # вызывает exit 1: временный каталог с ключевым материалом оставался на диске.
+  #
+  # Cleanup on BOTH RETURN and EXIT: RETURN alone does not fire when die() calls
+  # exit 1, so a temp directory holding key material was left behind.
   # shellcheck disable=SC2064
-  trap "rm -rf '$tmpdir'" RETURN
+  trap 'rm -rf -- "$tmpdir"' EXIT RETURN
 
-  openssl rand 32 > "$tmpdir/aes.key" || die "не сгенерировать ключ AES"
-  openssl rand 16 > "$tmpdir/iv.bin"  || die "не сгенерировать IV"
+  # 64 байта: 32 ключ шифрования + 32 ключ аутентификации.
+  openssl rand 64 > "$tmpdir/master.key" || die "не сгенерировать мастер-ключ"
+  openssl rand 16 > "$tmpdir/iv.bin" || die "не сгенерировать IV"
 
-  # openssl ждёт ключ и IV в HEX, а rand отдаёт байты.
+  head -c 32 "$tmpdir/master.key" > "$tmpdir/aes.key" || die "не разделить ключ (AES)"
+  tail -c 32 "$tmpdir/master.key" > "$tmpdir/mac.key" || die "не разделить ключ (HMAC)"
+
+  # openssl ждёт ключи и IV в HEX, а rand отдаёт байты.
   AES_HEX="$(od -An -v -tx1 "$tmpdir/aes.key" | tr -d ' \n')"
+  MAC_HEX="$(od -An -v -tx1 "$tmpdir/mac.key" | tr -d ' \n')"
   IV_HEX="$(od -An -v -tx1 "$tmpdir/iv.bin"  | tr -d ' \n')"
   [ "${#AES_HEX}" -eq 64 ] || die "ключ AES не 32 байта"
+  [ "${#MAC_HEX}" -eq 64 ] || die "ключ HMAC не 32 байта"
   [ "${#IV_HEX}"  -eq 32 ] || die "IV не 16 байт"
 
+  # Заворачивается МАСТЕР-секрет: получателю нужны оба ключа, а RSA-OAEP-SHA256
+  # на ключе 4096 принимает до 446 байт, так что 64 проходят свободно.
   openssl pkeyutl -encrypt -pubin -inkey "$PUBKEY" \
       -pkeyopt rsa_padding_mode:oaep \
       -pkeyopt rsa_oaep_md:sha256 \
       -pkeyopt rsa_mgf1_md:sha256 \
-      -in "$tmpdir/aes.key" -out "$tmpdir/wrapped.key" \
-    || die "не зашифровать ключ AES открытым ключом"
+      -in "$tmpdir/master.key" -out "$tmpdir/wrapped.key" \
+    || die "не зашифровать мастер-ключ открытым ключом"
 
   openssl enc -aes-256-cbc -K "$AES_HEX" -iv "$IV_HEX" \
       -in "$src" -out "$tmpdir/payload.bin" \
     || die "не зашифровать данные"
 
+  # Заголовок + шифротекст собираются ОТДЕЛЬНО: HMAC считается ровно по этим
+  # байтам, а тег дописывается после. Считать по уже дописанному тегу нельзя.
   {
     printf 'VPSB'
     printf '%08d' "$(wc -c < "$tmpdir/wrapped.key")"
     cat "$tmpdir/wrapped.key" "$tmpdir/iv.bin" "$tmpdir/payload.bin"
-  } > "$out" || die "не собрать итоговый файл"
+  } > "$tmpdir/authenticated.bin" || die "не собрать заголовок и шифротекст"
+
+  openssl dgst -sha256 -mac HMAC -macopt "hexkey:$MAC_HEX" \
+      -binary "$tmpdir/authenticated.bin" > "$tmpdir/tag.bin" \
+    || die "не посчитать HMAC"
+  [ "$(wc -c < "$tmpdir/tag.bin")" -eq 32 ] || die "HMAC не 32 байта"
+
+  cat "$tmpdir/authenticated.bin" "$tmpdir/tag.bin" > "$out" \
+    || die "не собрать итоговый файл"
 
   chmod 600 "$out"
-  # Ключ и IV стереть сразу: они больше не нужны, а на диске им делать нечего.
-  rm -f "$tmpdir/aes.key" "$tmpdir/iv.bin"
-  unset AES_HEX IV_HEX
+  # Ключевой материал стирается сразу: он больше не нужен, а на диске ему нечего
+  # делать. Каталог уберёт trap.
+  rm -f "$tmpdir/master.key" "$tmpdir/aes.key" "$tmpdir/mac.key" "$tmpdir/iv.bin"
+  unset AES_HEX MAC_HEX IV_HEX
 }
 
 # ------------------------------------------------------------------ upload
