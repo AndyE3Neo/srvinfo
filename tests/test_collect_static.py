@@ -69,17 +69,54 @@ quote_findings = check_shell.check_file(COLLECT)
 check_true(f"no apostrophe breaks a quoted string: "
            f"{[str(f) for f in quote_findings[:2]]}", not quote_findings)
 
-# An odd number of double quotes on a code line breaks parsing.
+# An odd number of double quotes on a code line breaks parsing — but ONLY when
+# those quotes are shell syntax. Inside a single-quoted span (`awk '...'`, `sed -e
+# '...'`) a double quote is a literal CHARACTER, and an odd count there is normal:
+# `gsub(/="[^"]*"/, "=[REDACTED]")` has five. Counting them as shell quoting made
+# this check fire on correct code and would have pushed a real fix into a rewrite.
+#
+# The scan therefore tracks single-quote state, including across lines, so a
+# multi-line awk program is skipped the way bash skips it.
 odd_quotes = []
+_in_single = False
 for number, line in enumerate(LINES, start=1):
     stripped = line.strip()
-    if stripped.startswith("#") or "\\\"" in stripped:
-        continue
-    # Count unescaped double quotes.
-    count = len(re.findall(r'(?<!\\)"', stripped))
-    if count % 2 == 1 and not stripped.endswith("\\"):
-        # Heredocs and deliberate continuations are excluded below.
-        odd_quotes.append((number, stripped))
+    # Double quotes inside a single-quoted span are literal; skip them.
+    if _in_single:
+        relevant = False
+    else:
+        relevant = not stripped.startswith("#") and not stripped.endswith("\\")
+    if relevant and "\\\"" not in stripped:
+        # Consult only the quotes that are OUTSIDE any single-quoted span on this line.
+        spans = []
+        i = 0
+        open_at = None
+        while i < len(line):
+            if line[i] == "\\" and open_at is None:
+                i += 2
+                continue
+            if line[i] == "'":
+                if open_at is None:
+                    open_at = i
+                else:
+                    spans.append((open_at, i))
+                    open_at = None
+            i += 1
+        count = 0
+        for match in re.finditer(r'(?<!\\)"', line):
+            if not any(a < match.start() < b for a, b in spans):
+                count += 1
+        if count % 2 == 1:
+            odd_quotes.append((number, stripped))
+    # Advance the cross-line single-quote state.
+    i = 0
+    while i < len(line):
+        if line[i] == "\\" and not _in_single:
+            i += 2
+            continue
+        if line[i] == "'":
+            _in_single = not _in_single
+        i += 1
 check_true(f"no lines with unbalanced double quotes ({odd_quotes[:3]})", not odd_quotes)
 
 # Backticks are only dangerous in code; comments routinely use them for emphasis.
