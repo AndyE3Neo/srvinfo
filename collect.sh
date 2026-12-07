@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  collect.sh — VPS documentation collector / сборщик данных для документации
-#  Version: 2.3.0
+#  Version: 2.4.0
 #
 #  Derived from AndyE3Neo/srvinfo audit.sh (same information backbone), with:
 #    * structured section markers      -> machine-parseable output
@@ -35,7 +35,7 @@
 # ==============================================================================
 set -o pipefail
 
-VERSION="2.3.0"
+VERSION="2.4.0"
 LABEL=""
 OUTFILE=""
 REDACT=1
@@ -503,7 +503,36 @@ redact() {
     # key = value / key: value where the key name looks secret
     {
       line = $0
-      if (line ~ /(password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|bearer|credential|_key=|KEY=)/) {
+      # `_key=` and `KEY=` требуют границы слова, иначе `primary_key=123` и
+      # `monkey=abc` попадают под правило: секрета в них нет, а имя содержит `key=`.
+      # Границу задаёт `[^[:alnum:]_]` перед ключом, плюс отдельный случай начала
+      # строки. Иначе получалось ложное срабатывание на каждом `foreign_key=`.
+      #
+      # `_key=` and `KEY=` need a word boundary: `primary_key=123` and `monkey=abc`
+      # hold no secret yet contain `key=`. The boundary is `[^[:alnum:]_]`, with the
+      # start-of-line case handled separately.
+      if (line ~ /(password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|bearer|credential)/ \
+          || line ~ /(^|[^[:alnum:]_])(_key|KEY)=/) {
+        # ЗНАЧЕНИЯ В КАВЫЧКАХ ОБРАБАТЫВАЮТСЯ ПЕРВЫМИ. Правило `=[^[:space:]]+`
+        # останавливается на первом пробеле, поэтому `password: "my secret pass"`
+        # превращалось в `password: [REDACTED] secret pass"` — остаток секрета
+        # уходил в документацию. Кавычки снимают эту проблему: правило забирает всё
+        # до закрывающей кавычки, пробелы внутри не важны.
+        #
+        # QUOTED VALUES FIRST. `=[^[:space:]]+` stops at the first space, so
+        # `password: "my secret pass"` became `password: [REDACTED] secret pass"` —
+        # the rest of the secret leaked into the documentation. Matching the closing
+        # quote takes the whole value, spaces included.
+        #
+        # Одинарная кавычка записана как \x27: буквальный апостроф внутри
+        # awk-программы в одинарных кавычках разрывает строку bash, и чётное число
+        # таких апострофов ломает скрипт «случайно работающим» образом.
+        # A literal apostrophe is written \x27: inside a single-quoted awk program a
+        # real one terminates the bash string, and an even count merely hides it.
+        gsub(/=[[:space:]]*"[^"]*"/, "=[REDACTED]", line)
+        gsub(/=[[:space:]]*\x27[^\x27]*\x27/, "=[REDACTED]", line)
+        gsub(/:[[:space:]]*"[^"]*"/, ": [REDACTED]", line)
+        gsub(/:[[:space:]]*\x27[^\x27]*\x27/, ": [REDACTED]", line)
         # mask only the value part, keep the key so the doc still shows what exists
         gsub(/=[^[:space:]]+/, "=[REDACTED]", line)
         # Two rules instead of one, so a URL SURVIVES while key:value stays covered.
@@ -536,8 +565,30 @@ redact() {
     }
   ' | sed -E \
       -e 's/("(password|passwd|secret|token|api_key|apikey|private_key)"[[:space:]]*:[[:space:]]*")[^"]*/\1[REDACTED]/gI' \
-      -e 's/((PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY)=)[^[:space:]]*/\1[REDACTED]/gI'
+      -e 's/((PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY)=)[^[:space:]]*/\1[REDACTED]/gI' \
+      -e 's/(^|[^[:alnum:]_])(KEY=)[^[:space:]]*/\1\2[REDACTED]/g' \
+      -e 's/(^|[^[:alnum:]_])("?)(jc|jmin|jmax|junk|s[1-4]|h[1-4]|i[1-5])"?([[:space:]]*[:=][[:space:]]*)[^[:space:],}"]+/\1\2\3\4[REDACTED-AWG-PARAM]/g'
 }
+
+# ПОЧЕМУ ПОСЛЕДНИЕ ДВА ПРАВИЛА.
+#   `KEY=` без границы слова режет `primary_key=123` и `monkey=abc`: в них нет
+#   секрета, но имя содержит `KEY=`. Граница `(^|[^[:alnum:]_])` требует, чтобы
+#   перед `KEY=` не было буквы, цифры или подчёркивания.
+#
+#   Параметры AmneziaWG (jc/jmin/jmax/s1-s4/h1-h4/i1-i5) обычно стоят отдельной
+#   строкой, и правило awk их ловит. ВСТРОЕННЫЕ формы — JSON (`"jc": 3`) или
+#   YAML-поток (`{jc: 3, jmin: 10}`) — отдельной строкой не являются, поэтому
+#   раньше проходили насквозь. Эти значения и есть отпечаток туннеля для DPI.
+#
+# WHY THE LAST TWO RULES.
+#   A bare `KEY=` also matches `primary_key=123` and `monkey=abc`, which hold no
+#   secret. The boundary `(^|[^[:alnum:]_])` requires no letter/digit/underscore
+#   before it.
+#
+#   AmneziaWG parameters normally sit on their own line, which the awk rule catches.
+#   INLINE forms — JSON (`"jc": 3`) or flow YAML (`{jc: 3, jmin: 10}`) — are not a
+#   line of their own, so they passed through untouched. Those values are the DPI
+#   fingerprint of the tunnel.
 
 # ==============================================================================
 #  MAIN
