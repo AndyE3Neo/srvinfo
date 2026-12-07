@@ -16,11 +16,16 @@
 
 Использование / Usage:
     python tools/fetch_backup.py --list
-    python tools/fetch_backup.py --list --host kdw
-    python tools/fetch_backup.py --host kdw
-    python tools/fetch_backup.py --host kdw --name etc-wireguard
-    python tools/fetch_backup.py --get /kdw/etc-wireguard-20261204T132717Z.tar.gz.enc
-    python tools/fetch_backup.py --host kdw --keep-going
+    python tools/fetch_backup.py --list --host-dir HOST
+    python tools/fetch_backup.py --host-dir HOST
+    python tools/fetch_backup.py --host-dir HOST --name etc-wireguard
+    python tools/fetch_backup.py --name collect --list-contents
+    python tools/fetch_backup.py --get /HOST/etc-wireguard-20261204T132717Z.tar.gz.enc
+
+    HOST — каталог хоста внутри хранилища (имя машины). Примеры намеренно
+    безобидны: файл публикуется, поэтому настоящих имён хостов здесь нет.
+    HOST is the host directory inside the store. The examples are deliberately
+    generic: this file is published, so no real host names appear in it.
 
 Пароль FTP берётся из переменной окружения BACKUP_FTP_PASS или из файла
 ~/.vps-backup.conf, чтобы не попадать в историю команд.
@@ -139,30 +144,37 @@ def decrypt(blob: bytes) -> bytes:
 
 def show(plain: bytes) -> None:
     """Показать содержимое архива, НЕ печатая значения ключей."""
+    # ОДНО открытие архива на весь разбор. Раньше `tarfile.open` вызывался внутри
+    # цикла, то есть gzip распаковывался заново для каждого файла — на архиве с
+    # десятками файлов это заметная и бессмысленная работа.
+    #
+    # ONE open for the whole listing. `tarfile.open` used to be called inside the
+    # loop, re-inflating the gzip stream once per member — needless work that grows
+    # with the archive.
     try:
         with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
-            members = tar.getmembers()
+            for member in tar.getmembers():
+                kind = "dir " if member.isdir() else "file"
+                print(f"      {kind} {member.size:>8} b  {member.name}")
+            sensitive = re.compile(
+                r"^\s*\w*(?:private|preshared|secret|password|token)\w*\s*=", re.I)
+            for member in tar.getmembers():
+                if not member.isfile() or member.size > 200_000:
+                    continue
+                handle = tar.extractfile(member)
+                if handle is None:
+                    continue
+                try:
+                    text = handle.read().decode("utf-8", "replace")
+                except Exception:
+                    continue
+                interesting = [l for l in text.split("\n")
+                               if sensitive.match(l)]
+                if interesting:
+                    print(f"      ({member.name}: {len(interesting)} секрет(ов) "
+                          f"скрыто при выводе)")
     except tarfile.TarError as exc:
         print(f"    (не tar.gz: {exc}; {len(plain)} байт)")
-        return
-    for member in members:
-        kind = "dir " if member.isdir() else "file"
-        print(f"      {kind} {member.size:>8} b  {member.name}")
-    sensitive = re.compile(r"^\s*\w*(?:private|preshared|secret|password|token)"
-                           r"\w*\s*=", re.I)
-    for member in members:
-        if not member.isfile() or member.size > 200_000:
-            continue
-        try:
-            text = tarfile.open(
-                fileobj=io.BytesIO(plain), mode="r:gz"
-            ).extractfile(member).read().decode("utf-8", "replace")
-        except Exception:
-            continue
-        interesting = [l for l in text.split("\n") if sensitive.match(l)]
-        if interesting:
-            print(f"      ({member.name}: {len(interesting)} секрет(ов) "
-                  f"скрыто при выводе)")
 
 
 def main(argv=None) -> int:
@@ -173,7 +185,7 @@ def main(argv=None) -> int:
     parser.add_argument("--user", help="логин FTP (иначе из окружения/конфига)")
     parser.add_argument("--list", action="store_true", help="только перечислить")
     parser.add_argument("--host-dir", dest="host_dir",
-                        help="каталог хоста внутри хранилища (kdw, vps01, …)")
+                        help="каталог хоста внутри хранилища (host directory)")
     parser.add_argument("--name", help="метка архива (etc-wireguard, phobos, …)")
     parser.add_argument("--get", help="точный путь на FTP для одного файла")
     parser.add_argument("--out", default=DEFAULT_OUT, help="куда сохранять")
