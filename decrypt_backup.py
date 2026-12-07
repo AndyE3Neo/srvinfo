@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hashlib
+import hmac
 import os
 import sys
 
@@ -64,7 +66,21 @@ def _load_crypto():
 
 
 def decrypt_blob(blob: bytes, private_pem: bytes) -> bytes:
-    """Расшифровать один файл. Бросает ValueError с понятной причиной."""
+    """Расшифровать один файл. Бросает ValueError с понятной причиной.
+
+    ПОРЯДОК ВАЖЕН: сначала HMAC, потом AES. Файлы едут через открытый FTP, и
+    подмена шифротекста — реальный сценарий. Проверка тега ДО расшифровки
+    означает, что повреждённые данные не доходят до AES вообще, поэтому
+    padding-oracle невозможен.
+
+    ORDER MATTERS: HMAC first, AES second. These files cross plain FTP, so
+    ciphertext tampering is a real scenario. Verifying the tag BEFORE decryption
+    means damaged data never reaches AES, which rules out a padding oracle.
+
+    Совместимость: v1 (без тега) распознаётся по длине развёрнутого ключа —
+    32 байта вместо 64. Он читается, но НЕ аутентифицирован; это осознанное
+    исключение, чтобы уже снятые бэкапы остались восстановимыми.
+    """
     hashes, serialization, padding, Cipher, algorithms, modes = _load_crypto()
 
     if not blob.startswith(MAGIC):
@@ -77,10 +93,16 @@ def decrypt_blob(blob: bytes, private_pem: bytes) -> bytes:
     except ValueError:
         raise ValueError("повреждён заголовок: длина ключа не читается")
 
+    # Минимум: заголовок + ключ + IV + хотя бы один блок шифротекста + тег.
+    if len(blob) < 12 + claimed + 16 + 16:
+        raise ValueError(
+            f"файл слишком короткий: {len(blob)} байт при заявленных "
+            f"{claimed} байтах ключа. Он обрезан при передаче.")
+
     start = 12
     wrapped = blob[start:start + claimed]
     iv = blob[start + claimed:start + claimed + 16]
-    ciphertext = blob[start + claimed + 16:]
+    rest = blob[start + claimed + 16:]
 
     if len(wrapped) != claimed:
         raise ValueError(f"файл обрезан: ожидалось {claimed} байт ключа, "
@@ -90,15 +112,39 @@ def decrypt_blob(blob: bytes, private_pem: bytes) -> bytes:
 
     key = serialization.load_pem_private_key(private_pem, password=None)
     try:
-        aes_key = key.decrypt(
+        master_key = key.decrypt(
             wrapped,
             padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
                          algorithm=hashes.SHA256(), label=None))
     except Exception as exc:
         raise ValueError(
-            f"ключ AES не разворачивается: {type(exc).__name__}. "
+            f"ключ не разворачивается: {type(exc).__name__}. "
             f"Либо это не тот приватный ключ, либо файл изменён. "
             f"Подмена данных тоже даёт эту ошибку — так и задумано.") from exc
+
+    # --- разбор версии по длине ключа
+    if len(master_key) == 64:
+        # v2: аутентифицированный формат.
+        ciphertext, expected_tag = rest[:-32], rest[-32:]
+        if len(expected_tag) != 32 or len(ciphertext) < 16:
+            raise ValueError(
+                f"файл слишком короткий для формата v2: {len(blob)} байт. "
+                f"Он обрезан при передаче.")
+        aes_key, mac_key = master_key[:32], master_key[32:]
+        authenticated = blob[:-32]
+        actual_tag = hmac.new(mac_key, authenticated, hashlib.sha256).digest()
+        # compare_digest: сравнение с постоянным временем, чтобы тег нельзя было
+        # подобрать по времени ответа.
+        if not hmac.compare_digest(actual_tag, expected_tag):
+            raise ValueError(
+                "HMAC verification failed: archive was tampered with or corrupted")
+    elif len(master_key) == 32:
+        # v1: без тега. Читается для совместимости, но НЕ проверяется.
+        aes_key, ciphertext = master_key, rest
+    else:
+        raise ValueError(
+            f"развёрнутый ключ неожиданной длины: {len(master_key)} байт "
+            f"(ожидалось 32 для v1 или 64 для v2)")
 
     decryptor = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).decryptor()
     padded = decryptor.update(ciphertext) + decryptor.finalize()
