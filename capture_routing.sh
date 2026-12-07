@@ -106,6 +106,19 @@ redact() {
       # только переносимые конструкции POSIX awk (без \1 в replacement).
       # Secret-looking assignments: keep the name, drop the value.
       if (line ~ /(password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|client[_-]?secret|auth[_-]?token|bearer|credential)/) {
+        # ЗНАЧЕНИЯ В КАВЫЧКАХ — ПЕРВЫМИ. `=[^[:space:]]+` обрывается на первом
+        # пробеле, поэтому `password: "my secret pass"` оставляло
+        # `password: [REDACTED] secret pass"` — остаток секрета попадал в вывод.
+        # Кавычки забирают значение целиком. См. collect.sh: там то же правило.
+        # Одинарная кавычка записана как \x27, иначе апостроф разорвал бы
+        # awk-программу в одинарных кавычках.
+        #
+        # QUOTED VALUES FIRST: `=[^[:space:]]+` stops at the first space and left
+        # half the secret behind. Matching the closing quote takes the whole value.
+        gsub(/=[[:space:]]*"[^"]*"/, "=[REDACTED]", line)
+        gsub(/=[[:space:]]*\x27[^\x27]*\x27/, "=[REDACTED]", line)
+        gsub(/:[[:space:]]*"[^"]*"/, ": [REDACTED]", line)
+        gsub(/:[[:space:]]*\x27[^\x27]*\x27/, ": [REDACTED]", line)
         gsub(/=[^[:space:]]+/, "=[REDACTED]", line)
         # See collect.sh: a single `:[[:space:]]*[^[:space:]]+` also ate the `://` of
         # every URL, destroying the context. Two rules cover key:value with and
