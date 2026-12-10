@@ -100,6 +100,14 @@ BAD_CASES = [
     ("classDef with no appearance",
      'flowchart TB\n  classDef critical stroke-width:3px\n  A["x"]:::critical\n',
      "no fill"),
+    # Only `end` without `subgraph` was ever reported. The reverse — a `subgraph`
+    # with no `end` — passed silently, and Mermaid then swallows the rest of the
+    # file into the block or fails to render.
+    ("unclosed subgraph at EOF",
+     'flowchart TB\n  subgraph cluster_a["A"]\n    A["x"]\n', "never closed"),
+    ("nested unclosed subgraph",
+     'flowchart TB\n  subgraph outer["O"]\n  subgraph inner["I"]\n    A["x"]\n',
+     "never closed"),
 ]
 
 for label, text, expected_fragment in BAD_CASES:
@@ -116,6 +124,14 @@ check("circle shape accepted", problems, [])
 # Subroutine / parallelogram.
 problems, _ = check_mermaid.check_file(with_temp_file('flowchart TB\n  A[["sub"]]\n  B[/"para"/]\n'))
 check("subroutine and parallelogram accepted", problems, [])
+
+# A PROPERLY closed subgraph must not raise the new EOF rule. This is the guard
+# that makes the previous two cases meaningful: without it, a rule that flagged
+# every subgraph would also "pass" the bad cases.
+problems, _ = check_mermaid.check_file(with_temp_file(
+    'flowchart TB\n  subgraph cluster_a["A"]\n    A["x"]\n  end\n'
+    '  subgraph cluster_b["B"]\n    B["y"]\n  end\n  A --> B\n'))
+check("a closed subgraph pair is accepted", problems, [])
 
 # A class that DOES set an appearance is accepted, and a node declared once is too:
 # the two new rules must not fire on correct input.
@@ -155,6 +171,13 @@ SECRET_CASES = [
     ("amneziawg h1 range", "  h1: 118845844-503943929\n"),
     ("amneziawg i1 junk packet",
      "  i1: <r 2><b 0x858000010002000000003c><rc 60><b 0x0463646e73>\n"),
+    # INLINE forms. The parameters normally sit on their own line, but JSON
+    # (`"jc": 3`) and flow YAML (`{jc: 3, jmin: 10}`) put them after `{`, `,` or a
+    # quote — never at a line start, which is what the old `^\s*` rule required. All
+    # three shapes below passed the scanner untouched before the fix.
+    ("amneziawg inline json", '{"jc": 3, "jmin": 10, "jmax": 20}\n'),
+    ("amneziawg inline flow yaml", "{jc: 3, jmin: 10, s1: 12}\n"),
+    ("amneziawg single-quoted key", "{'s1': 12}\n"),
     # An EMPTY private key field is a placeholder too, but a real base64 value in
     # the same field must still be an error — the placeholder rule must not become
     # a blanket exemption for the word "private key".
@@ -187,6 +210,12 @@ CLEAN_CASES = [
     ("wg hidden preshared", "  preshared key: (hidden)\n"),
     ("redaction marker with colon", "  private key: [REDACTED]\n"),
     ("asterisk mask", "private_key = ****\n"),
+    # The widened AWG pattern must not fire on ordinary text that merely contains
+    # these letter pairs. Without the `(?<![A-Za-z0-9_])` lookbehind, `majc: 3` and
+    # a line like `total s1x = 3` matched and produced false errors.
+    ("a word merely ending in jc", "majc: 3\n"),
+    ("a longer identifier starting with s1", "total s1x = 3\n"),
+    ("jc with no assignment", "the jc value is documented above\n"),
 ]
 
 for label, content in CLEAN_CASES:
@@ -934,6 +963,213 @@ with temp_dir("eph") as tmpdir:
           validate.in_ephemeral_range(ranges, "tcp", 52613), False)
     check("a non-numeric port does not match",
           validate.in_ephemeral_range(ranges, "udp", "http"), False)
+
+
+# ================================================================ inventory ports
+# `public_ports()` merges a host's services and containers. A container port is
+# skipped when a service already accounts for it — and the comparison used the PORT
+# NUMBER alone, so a container's `53/udp` disappeared whenever a service held
+# `53/tcp`. The protocol is part of the identity.
+import inventory as _inventory  # noqa: E402
+
+INV_DIR = os.path.join(SCRATCH, "inv-ports")
+os.makedirs(INV_DIR, exist_ok=True)
+
+
+def _write(name, text):
+    with open(os.path.join(INV_DIR, name), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
+_write("meta.yaml", "project: t\ndata_status: verified\nupdated: 2026-01-01\n")
+_write("servers.yaml", "- id: srv-a\n  name: A\n  provider: P\n  status: active\n"
+                       "  role: [app]\n  environment: prod\n  criticality: high\n"
+                       "  secrets_ref: vault://a\n")
+_write("networks.yaml", "[]\n")
+_write("clients.yaml", "[]\n")
+_write("domains.yaml", "[]\n")
+_write("interconnects.yaml", "[]\n")
+_write("containers.yaml",
+       "- id: ctr-a\n  name: A\n  server_id: srv-a\n  image: img\n  ports:\n"
+       "    - {proto: udp, port: 53, bind: 0.0.0.0, exposure: public}\n"
+       "    - {proto: tcp, port: 53, bind: 0.0.0.0, exposure: public}\n")
+_write("services.yaml",
+       "- id: svc-a\n  name: A\n  server_id: srv-a\n  ports:\n"
+       "    - {proto: tcp, port: 53, bind: 0.0.0.0, exposure: public}\n")
+
+_inv = _inventory.Inventory(INV_DIR)
+_ports = _inv.public_ports("srv-a")
+_pairs = sorted((p.get("proto"), p.get("port")) for _, p in _ports)
+# Two entries: the service's tcp/53, and the container's udp/53. The container also
+# declares tcp/53, but that IS the service's socket and is correctly folded in.
+# Before the fix the container's udp/53 was dropped and only tcp/53 remained, so a
+# DNS service reachable only over UDP vanished from the report.
+check("inventory: container udp/53 survives a service on tcp/53", _pairs,
+      [("tcp", 53), ("udp", 53)])
+
+# The de-duplication must still WORK for the same protocol: a service and a
+# container both declaring tcp/53 is one socket, not two.
+_write("containers.yaml",
+       "- id: ctr-a\n  name: A\n  server_id: srv-a\n  image: img\n  ports:\n"
+       "    - {proto: tcp, port: 53, bind: 0.0.0.0, exposure: public}\n")
+_inv2 = _inventory.Inventory(INV_DIR)
+check("inventory: the same protocol and port is still de-duplicated",
+      len(_inv2.public_ports("srv-a")), 1)
+
+# A missing `proto` on either side compares as equal, so the same socket is not
+# listed twice just because one record omitted the field.
+check("inventory: a missing proto is treated as matching",
+      _inventory._same_port({"port": 53}, {"port": 53, "proto": "tcp"}), True)
+check("inventory: a different proto is not a match",
+      _inventory._same_port({"port": 53, "proto": "udp"},
+                            {"port": 53, "proto": "tcp"}), False)
+check("inventory: a different port is not a match",
+      _inventory._same_port({"port": 53, "proto": "tcp"},
+                            {"port": 54, "proto": "tcp"}), False)
+
+
+# ================================================================ validate roles
+# `mermaid._role_label` renders web/media/proxy/gateway, but `validate` did not list
+# them, so the inventory was warned about roles the toolkit fully supported.
+_ROLE_SRC = open(os.path.join(TOOLS, "validate.py"), encoding="utf-8").read()
+for _role in ("web", "media", "proxy", "gateway"):
+    check(f"validate: role {_role!r} is accepted", f'"{_role}"' in _ROLE_SRC, True)
+# And they must be roles mermaid can actually label, or the lists would have been
+# made to agree by inventing roles.
+_MERMAID_SRC = open(os.path.join(TOOLS, "mermaid.py"), encoding="utf-8").read()
+for _role in ("web", "media", "proxy", "gateway"):
+    check(f"mermaid: role {_role!r} has a label",
+          f'"{_role}":' in _MERMAID_SRC, True)
+
+
+# ================================================ audit drift: peer sources
+# `check_audit_drift` reports WireGuard peers whose `allowed_ips` the inventory does
+# not account for. Three peer sources feed it, and their DATA SHAPES DIFFER:
+#
+#   facts["wireguard"]             -> {"interfaces": [...], "peers": [...]}   (dict)
+#   parsed["awg_status"]           -> {"interfaces": [...], "peers": [...]}   (dict)
+#   facts["wireguard_containers"]  -> [ {container, peers: [...]}, ... ]       (list)
+#
+# The AmneziaWG branch iterated `parsed["awg_status"]` as if it were a list of
+# interface dicts. Iterating a dict yields its STRING KEYS, so `isinstance(iface,
+# dict)` was always False and the branch never reported anything — six real
+# AmneziaWG peers across two hosts went unchecked. These tests pin all three shapes.
+
+DRIFT_NETWORKS = """- id: net-wg
+  name: wg0
+  cidr: 10.50.0.0/24
+  purpose: wireguard
+  members:
+    - {ip: 10.50.0.2}
+"""
+
+
+def _drift_audit(parsed=None, facts=None, redacted=True):
+    """A minimal parsed-audit record, in the shape parse_audit.py produces."""
+    return {
+        "host": "srv-a",
+        "format": "collect.sh",
+        "redacted": redacted,
+        "sections_found": sorted((parsed or {}).keys()),
+        "sections_missing": [],
+        "sections_not_applicable": [],
+        "warnings": [],
+        "parsed": parsed or {},
+        "facts": facts or {},
+    }
+
+
+def _drift_findings(parsed=None, facts=None):
+    with temp_dir("drift") as tmpdir:
+        write_inventory(tmpdir, BASE_SERVER, networks=DRIFT_NETWORKS)
+        inv = _inventory.Inventory(tmpdir)
+        report = validate.Report()
+        validate.check_audit_drift(inv, {"srv-a": _drift_audit(parsed, facts)}, report)
+        return [f for f in report.findings if f["code"] == "audit.wg.undocumented"]
+
+
+# --- shape 1: AmneziaWG. The peer lives in parsed["awg_status"]["peers"].
+_awg_findings = _drift_findings(parsed={
+    "awg_status": {
+        "interfaces": [{"name": "awg0"}],
+        "peers": [{"allowed_ips": ["10.99.0.5/32"]}],
+    },
+})
+check("drift: an undocumented AmneziaWG peer is reported",
+      len(_awg_findings), 1)
+if _awg_findings:
+    check_true("drift: the AmneziaWG finding names AmneziaWG",
+               "AmneziaWG" in _awg_findings[0]["message"])
+    check_true("drift: the AmneziaWG finding names the address",
+               "10.99.0.5/32" in _awg_findings[0]["message"])
+    # A single interface is unambiguous, so it is named.
+    check_true("drift: a single awg interface is named in the message",
+               "awg0" in _awg_findings[0]["message"])
+
+# With SEVERAL interfaces the flat `peers` list does not say which peer belongs to
+# which tunnel, so naming one would attribute the peer to the wrong interface.
+_awg_multi = _drift_findings(parsed={
+    "awg_status": {
+        "interfaces": [{"name": "awg0"}, {"name": "awg1"}],
+        "peers": [{"allowed_ips": ["10.99.0.9/32"]}],
+    },
+})
+check("drift: a multi-interface AmneziaWG peer is still reported",
+      len(_awg_multi), 1)
+if _awg_multi:
+    check_true("drift: no interface is named when several are present",
+               "awg0" not in _awg_multi[0]["message"]
+               and "awg1" not in _awg_multi[0]["message"])
+
+# --- shape 2: a peer INSIDE a container. The peer lives under each list element.
+_ctr_findings = _drift_findings(facts={
+    "wireguard_containers": [
+        {"container": "wiredash", "peers": [{"allowed_ips": ["10.99.0.6/32"]}]},
+    ],
+})
+check("drift: an undocumented container peer is reported",
+      len(_ctr_findings), 1)
+if _ctr_findings:
+    check_true("drift: the container finding names the container",
+               "wiredash" in _ctr_findings[0]["message"])
+    check_true("drift: the container finding names the address",
+               "10.99.0.6/32" in _ctr_findings[0]["message"])
+
+# --- shape 3: the HOST itself, the original source, must keep working.
+_host_findings = _drift_findings(facts={
+    "wireguard": {
+        "interfaces": [{"name": "wg0"}],
+        "peers": [{"allowed_ips": ["10.99.0.7/32"]}],
+    },
+})
+check("drift: an undocumented host peer is still reported",
+      len(_host_findings), 1)
+
+# --- a DOCUMENTED peer must stay silent on every source, or the check is noise.
+_documented = {"wireguard": {"peers": [{"allowed_ips": ["10.50.0.2/32"]}]},
+               "wireguard_containers": [
+                   {"container": "c", "peers": [{"allowed_ips": ["10.50.0.2/32"]}]}]}
+check("drift: a documented host peer is silent",
+      _drift_findings(facts=_documented), [])
+check("drift: a documented AmneziaWG peer is silent",
+      _drift_findings(parsed={"awg_status": {
+          "interfaces": [{"name": "awg0"}],
+          "peers": [{"allowed_ips": ["10.50.0.2/32"]}]}}), [])
+
+# --- malformed / empty shapes must not crash. The fix reads a dict, so every one of
+# these was a plausible input that the old iteration silently skipped.
+for _label, _value in (("absent", None), ("empty dict", {}), ("a list", []),
+                       ("a string", "nonsense"),
+                       ("peers not a list", {"peers": "nonsense"}),
+                       ("null fields", {"interfaces": None, "peers": None}),
+                       ("peer not a dict", {"peers": ["nonsense"]})):
+    try:
+        _res = _drift_findings(parsed={"awg_status": _value})
+        check(f"drift: awg_status of {_label} is handled without crashing",
+              _res, [])
+    except Exception as _exc:                     # noqa: BLE001 - the point
+        check_true(f"drift: awg_status of {_label} crashed: "
+                   f"{type(_exc).__name__}: {_exc}", False)
 
 
 # ================================================================ report

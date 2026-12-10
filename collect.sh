@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  collect.sh — VPS documentation collector / сборщик данных для документации
-#  Version: 2.4.0
+#  Version: 2.5.0
 #
 #  Derived from AndyE3Neo/srvinfo audit.sh (same information backbone), with:
 #    * structured section markers      -> machine-parseable output
@@ -35,7 +35,7 @@
 # ==============================================================================
 set -o pipefail
 
-VERSION="2.4.0"
+VERSION="2.5.0"
 LABEL=""
 OUTFILE=""
 REDACT=1
@@ -298,6 +298,134 @@ started={{.State.StartedAt}}' 2>&1 || echo "inspect failed for $c"
   # whose name contains a space or a wildcard character produced a broken command
   # rather than an error.
   run docker_container_env_keys sh -c 'docker ps -q | while read -r c; do echo "--- $c"; docker inspect "$c" --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed "s/=.*//"; done'
+
+  # COMPOSE SECRET HYGIENE.
+  #
+  # The section above proves a variable EXISTS; it cannot show whether the value in
+  # the compose file is a literal or a reference to .env. A compose file with
+  # `POSTGRES_PASSWORD: hunter2` commits that password forever, and it is the first
+  # thing anyone restoring the host reads.
+  #
+  # ONLY THE SHAPE IS COLLECTED, NEVER THE VALUE. For every key that looks secret
+  # the collector prints one of three verdicts:
+  #   ref=${VAR} / ref=$VAR  the value comes from .env (or the environment) and is
+  #                          NOT collected here — this is the correct shape;
+  #   verdict=LITERAL        the value is written out in the compose file itself,
+  #                          reported by LENGTH only;
+  #   verdict=literal-*      a literal that looks like a placeholder.
+  # A value is echoed ONLY when it is a variable reference, and then only its NAME:
+  # the report proves a secret is hardcoded without copying the secret into the
+  # audit.
+  #
+  # .env ITSELF IS NEVER READ. Only whether the file exists and its key NAMES.
+  #
+  # WHY NOT `docker compose config`: it resolves every variable and prints the
+  # composed result, i.e. all secrets in cleartext. It is exactly the wrong tool.
+  section compose_secret_hygiene
+  compose_files=$(if [ "$SUDO_OK" -eq 1 ]; then
+                    $SUDO find /srv /opt /root /home -maxdepth 4 \
+                      \( -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \
+                         -o -name 'compose.yml' -o -name 'compose.yaml' \) -type f 2>/dev/null
+                  else
+                    find /srv /opt /home -maxdepth 4 \
+                      \( -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \
+                         -o -name 'compose.yml' -o -name 'compose.yaml' \) -type f 2>/dev/null
+                  fi | head -n 40)
+  if [ -z "$compose_files" ]; then
+    echo '[no compose file found]'
+  else
+    for cf in $compose_files; do
+      printf -- '--- file %s\n' "$cf"
+      # Does a .env sit beside it? Its ABSENCE is the finding that matters: a
+      # ${VAR} reference with no .env resolves to empty at run time.
+      #
+      # `-e` rather than `-r`: inside a CONTAINER the compose file is usually
+      # bind-mounted and owned by root, so a `-r` test run as a non-root user
+      # reports "no .env" for a file that exists. The file is not read here, only
+      # named, so existence is the right question.
+      cf_dir=$(dirname "$cf")
+      if [ -e "$cf_dir/.env" ]; then
+        printf 'env_file=%s/.env present=yes\n' "$cf_dir"
+        # Key NAMES only, never values. The value part is everything after the
+        # first `=`, so a value that itself contains `=` cannot leak.
+        printf 'env_keys=%s\n' "$(
+          $SUDO grep -hoE '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=' \
+            "$cf_dir/.env" 2>/dev/null \
+          | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/[[:space:]]*=$//' \
+          | sort -u | tr '\n' ',' )"
+      else
+        printf 'env_file=%s/.env present=no\n' "$cf_dir"
+      fi
+      # Secret-shaped keys, one verdict per line. The sed rewrite turns
+      # `KEY: value` / `KEY=value` into `KEY<TAB>value`; the shell case below
+      # decides whether that value is a reference or a literal.
+      $SUDO grep -hE '^[[:space:]]*-?[[:space:]]*[A-Za-z_][A-Za-z0-9_.-]*[[:space:]]*[:=]' "$cf" 2>/dev/null \
+        | grep -iE '(pass(word|wd)?|secret|token|api[_-]?key|apikey|credential|auth|private[_-]?key|access[_-]?key|psk)' \
+        | sed -E \
+            -e 's/^[[:space:]]*-?[[:space:]]*//' \
+            -e 's/[[:space:]]*[:=][[:space:]]*/|/' \
+            -e 's/[[:space:]]+$//' \
+            -e 's/^([^|]*)\|(.*)$/\1\t\2/' \
+        | while IFS="$(printf '\t')" read -r skey sval; do
+            [ -n "$skey" ] || continue
+            # Strip surrounding quotes so a quoted reference is still recognised.
+            sval=$(printf '%s' "$sval" | sed -E "s/^[\"']//; s/[\"']\$//")
+            case "$sval" in
+              '${'*)
+                # A `${...}` reference. ONLY THE VARIABLE NAME IS PRINTED.
+                #
+                # `${DB_PASS:-hunter2}` is a valid reference whose FALLBACK is a
+                # real secret: printing the expression verbatim would copy hunter2
+                # into the audit. This was found by simulating the pipeline before
+                # running it on a host. The name is extracted up to the first
+                # character that ends it (`:`, `}`, `-`, `#`, `%`, `/`), and
+                # everything after that is dropped unread.
+                refname=$(printf '%s' "$sval" | sed -E 's/^\$\{([A-Za-z_][A-Za-z0-9_]*).*/\1/')
+                printf 'secret_key=%s ref=${%s}\n' "$skey" "$refname" ;;
+              '$'[A-Za-z_]*)
+                # A bare `$VAR`: the whole token is the name, nothing follows it
+                # that could hold a value. Safe to print as-is.
+                refname=$(printf '%s' "$sval" | sed -E 's/^\$([A-Za-z_][A-Za-z0-9_]*).*/\1/')
+                printf 'secret_key=%s ref=$%s\n' "$skey" "$refname" ;;
+              '')
+                # `KEY:` with the value on following lines (YAML block) or empty.
+                printf 'secret_key=%s ref=nested-or-empty\n' "$skey" ;;
+              *)
+                # A LITERAL. The value is never printed: only that it is literal,
+                # how long it is, and whether it looks like a placeholder.
+                vlen=$(printf '%s' "$sval" | wc -c | tr -d ' ')
+                case "$sval" in
+                  *'${'*) verdict="literal-with-interpolation" ;;
+                  ChangeMe*|change*me*|CHANGE_ME*|changeme*|'***'*|*'<='*|*'>'*) verdict="literal-placeholder" ;;
+                  *) verdict="LITERAL" ;;
+                esac
+                printf 'secret_key=%s ref=none verdict=%s len=%s\n' "$skey" "$verdict" "$vlen" ;;
+            esac
+          done
+    done
+    # Summary counts. The per-file loop above runs in a pipeline, so counters set
+    # inside it would die with the subshell; the counts are therefore recomputed
+    # here from the same greps. A LITERAL count above zero is the finding that
+    # matters: it means a real secret is stored in a file that gets copied around.
+    compose_file_count=$(printf '%s\n' "$compose_files" | grep -c .)
+    literal_count=$(
+      for cf in $compose_files; do
+        $SUDO grep -hE '^[[:space:]]*-?[[:space:]]*[A-Za-z_][A-Za-z0-9_.-]*[[:space:]]*[:=]' "$cf" 2>/dev/null \
+          | grep -iE '(pass(word|wd)?|secret|token|api[_-]?key|apikey|credential|auth|private[_-]?key|access[_-]?key|psk)' \
+          | sed -E -e 's/^[[:space:]]*-?[[:space:]]*//' -e 's/[[:space:]]*[:=][[:space:]]*/|/' \
+          | awk -F'|' '{v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); gsub(/^["\x27]|["\x27]$/,"",v);
+                        if (v != "" && v !~ /^\$/) print "LITERAL"}'
+      done | grep -c LITERAL
+    )
+    printf 'compose_files_scanned=%s\n' "$compose_file_count"
+    printf 'compose_secrets_literal=%s\n' "$literal_count"
+    if [ "$literal_count" -gt 0 ]; then
+      printf 'compose_verdict=INSECURE\n'
+    else
+      printf 'compose_verdict=OK\n'
+    fi
+  fi
+  end_section compose_secret_hygiene
 else
   section docker_ps
   echo '[docker not installed]'
@@ -498,6 +626,77 @@ redact() {
     # connection and the obfuscation stops working. Must be stripped before commit.
     /^[[:space:]]*(jc|jmin|jmax|junk|s1|s2|s3|s4|h1|h2|h3|h4|i1|i2|i3|i4|i5)[[:space:]]*[:=]/ {
       sub(/[:=].*/, "= [REDACTED-AWG-PARAM]"); print; next
+    }
+
+    # SECOND LINE OF DEFENCE for `compose_secret_hygiene`.
+    #
+    # That section never prints a literal secret: it prints
+    #   secret_key=NAME ref=none verdict=LITERAL len=N
+    # The section is built from grepped compose lines though, so a future edit
+    # could reintroduce a path that prints the value. These rules make the marker
+    # authoritative, so the guarantee does not depend on the section staying
+    # perfect: a `ref=` that is not a `$variable` reference is masked, and
+    # `env_keys=` (which should be NAMES only) loses anything after `=`.
+    /^secret_key=/ {
+      line = $0
+      if (line !~ /ref=[$]/ && line !~ /ref=(none|nested-or-empty)/) {
+        sub(/ref=[^[:space:]]*/, "ref=[REDACTED]", line)
+      }
+      # A fallback reference is already reduced to its variable name by the
+      # section above, but if a fallback ever survives, drop it here too: the value
+      # after the separator (`:-`, `:=`, `:?`, `:#`, `:%`, `:/`, `-`, `=`, `?`) is
+      # exactly where a real secret hides.
+      #
+      # A single `sub`, NOT a `while` loop: a loop whose replacement still matches
+      # the pattern would spin forever. The closing brace is part of the match so
+      # no stray `}` is left behind.
+      sub(/ref=[$][{][A-Za-z_][A-Za-z0-9_]*[:#%?\/=-][^}]*[}]/, "ref=[REDACTED-FALLBACK]", line)
+      # SANCTIONED SHAPES ONLY. The section emits exactly these; anything else is a
+      # value that leaked through a broken edit, and the whole line is masked.
+      #
+      # Testing found the case this exists for: `secret_key=REAL<TAB>hunter2`
+      # matched none of the rules above and carried the secret out untouched,
+      # because those rules only look at `ref=`.
+      #
+      # `verdict` is written in two cases by the section (LITERAL as a flag,
+      # literal-placeholder as a word), so the pattern is case-insensitive.
+      if (line ~ /^secret_key=[^[:space:]]+[[:space:]]+ref=[$][A-Za-z_][A-Za-z0-9_]*[[:space:]]*$/ \
+       || line ~ /^secret_key=[^[:space:]]+[[:space:]]+ref=[$][{][A-Za-z_][A-Za-z0-9_]*[}][[:space:]]*$/ \
+       || line ~ /^secret_key=[^[:space:]]+[[:space:]]+ref=nested-or-empty[[:space:]]*$/ \
+       || line ~ /^secret_key=[^[:space:]]+[[:space:]]+ref=\[REDACTED[^]]*\][[:space:]]*$/) {
+        print line; next
+      }
+      # `verdict=` lines carry a length and a verdict word, never a value.
+      if (line ~ /^secret_key=[^[:space:]]+[[:space:]]+ref=none[[:space:]]+verdict=[A-Za-z][A-Za-z-]*[[:space:]]+len=[0-9]+[[:space:]]*$/) {
+        print line; next
+      }
+      # Anything else: the name is kept, the rest is dropped. The name is what makes
+      # the finding actionable, so the line is not discarded entirely.
+      name = line
+      sub(/^secret_key=/, "", name)
+      sub(/[[:space:]].*$/, "", name)
+      print "secret_key=" name " [REDACTED-UNRECOGNISED-FORM]"
+      next
+    }
+    /^[[:space:]]*env_keys=/ {
+      # `env_keys=A,B,C` names only. The NAMES must survive: they are what proves a
+      # variable exists. Only a name that carries an `=` (i.e. a VALUE was grabbed
+      # by mistake) loses its right-hand side.
+      #
+      # The first version masked `=...` globally, which turned the useful
+      # `env_keys=DB_PASS=hunter2` into `env_keys=[REDACTED],TOKEN=[REDACTED]` and
+      # destroyed the very names the line exists to report.
+      line = $0
+      sub(/^[[:space:]]*env_keys=/, "", line)
+      out = ""
+      n = split(line, parts, ",")
+      for (i = 1; i <= n; i++) {
+        item = parts[i]
+        p = index(item, "=")
+        if (p > 0) item = substr(item, 1, p - 1)
+        out = (i == 1) ? item : out "," item
+      }
+      print "env_keys=" out; next
     }
 
     # key = value / key: value where the key name looks secret

@@ -58,7 +58,8 @@ LEGACY_MAP = {
 # for legacy input and is reported as informational rather than as a gap.
 LEGACY_UNAVAILABLE = {"users", "sshd_config", "docker_inspect_summary",
                       "docker_container_env_keys", "tls_certificates",
-                      "wireguard_status", "kernel_params", "systemd_enabled"}
+                      "wireguard_status", "kernel_params", "systemd_enabled",
+                      "compose_secret_hygiene"}
 
 # Sections missing from ANY audit that the documentation genuinely needs.
 IMPORTANT_SECTIONS = [
@@ -71,7 +72,7 @@ DESIRABLE_SECTIONS = [
     "system_info", "net_addresses", "listening_ports", "firewall",
     "systemd_running", "docker_ps", "cron_jobs", "installed_packages",
     "users", "sshd_config", "docker_inspect_summary", "tls_certificates",
-    "wireguard_status", "kernel_params",
+    "wireguard_status", "kernel_params", "compose_secret_hygiene",
 ]
 
 SERVICE_UNIT_RE = re.compile(r"^([A-Za-z0-9@_.\\-]+\.(?:service|socket|timer|mount|target))")
@@ -453,6 +454,19 @@ def parse_firewall(lines) -> dict:
     result therefore reports each tool found and picks the *most protective*
     combined verdict rather than trusting the first tool listed.
     """
+
+    def _already_open(port, proto):
+        """Is this (port, protocol) pair already recorded?
+
+        DEDUPE BY THE PAIR, NOT BY THE PORT. `53/tcp ALLOW` and `53/udp ALLOW` are
+        two different services, but keying on the port alone meant the second one
+        was silently dropped — so a host allowing only DNS over UDP looked like it
+        also allowed TCP/53. Rule order decides which spelling survived, which made
+        the result depend on the order the tools were probed in.
+        """
+        return any(p["port"] == port and p.get("proto") == proto
+                   for p in result["open_ports"])
+
     text = "\n".join(lines)
     result = {
         "tool": None,
@@ -486,7 +500,7 @@ def parse_firewall(lines) -> dict:
                     "from": match.group(3) or "anywhere",
                     "via": "ufw",
                 }
-                if entry["port"] not in [p["port"] for p in result["open_ports"]]:
+                if not _already_open(entry["port"], entry["proto"]):
                     result["open_ports"].append(entry)
 
     # --- nftables
@@ -516,7 +530,7 @@ def parse_firewall(lines) -> dict:
                     entry = {"port": value,
                              "proto": proto_match.group(1) if proto_match else "tcp",
                              "from": "parsed", "via": "nftables"}
-                    if value not in [p["port"] for p in result["open_ports"]]:
+                    if not _already_open(value, entry["proto"]):
                         result["open_ports"].append(entry)
 
     # --- inbound policy
@@ -587,11 +601,44 @@ def parse_firewall(lines) -> dict:
         result["tools"].append({"name": "iptables", "active": True})
         result["rules_count"] = sum(1 for line in lines
                                     if line.strip().startswith(("ACCEPT", "DROP", "REJECT", "-A")))
-        for match in re.finditer(r"dpt:(\d+)", text):
-            port = _to_int(match.group(1))
-            if port and port not in [p["port"] for p in result["open_ports"]]:
-                result["open_ports"].append({"port": port, "proto": "tcp",
-                                             "from": "parsed", "via": "iptables"})
+        # ПРОТОКОЛ И ДИАПАЗОН БЕРУТСЯ ИЗ СТРОКИ, А НЕ ПРЕДПОЛАГАЮТСЯ.
+        # Раньше протокол был жёстко "tcp", поэтому `udp dpt:51861` попадал в
+        # документацию как TCP. В парке 47 UDP-правил против 32 TCP — то есть
+        # большая часть правил была описана неверно. Диапазоны (`dpts:8000:8100`)
+        # не разбирались вовсе и терялись.
+        #
+        # THE PROTOCOL AND RANGE COME FROM THE LINE, NOT FROM A GUESS. The protocol
+        # was hardcoded "tcp", so `udp dpt:51861` was documented as TCP — and the
+        # fleet has 47 UDP rules against 32 TCP, so most of them were mislabelled.
+        # Ranges (`dpts:8000:8100`) were not parsed at all and were lost.
+        #
+        # iptables prints the protocol token before the port:
+        #   0 0 ACCEPT udp -- ... udp dpt:51861
+        # and a range as `dpts:start:end`. A single port expands to one entry; a
+        # range is recorded with `range: [start, end]` rather than materialised into
+        # thousands of rows, which would bloat every downstream report.
+        for line in text.split("\n"):
+            port_match = re.search(r"\b(tcp|udp)\s+dpts?:(\d+)(?::(\d+))?", line)
+            if not port_match:
+                # `-A INPUT -p udp -m udp --dport 53` form, used by `iptables-save`
+                # and by hand-written rules rather than the `-L` listing. The gap
+                # between `-p` and `--dport` contains further flags (`-m udp`), so it
+                # cannot be `[^-\n]*` — that stops at the first hyphen.
+                port_match = re.search(
+                    r"-p\s+(tcp|udp)\b.*?--dport[s]?\s+(\d+)(?::(\d+))?", line)
+            if not port_match:
+                continue
+            proto = port_match.group(1).lower()
+            start = _to_int(port_match.group(2))
+            end = _to_int(port_match.group(3)) if port_match.group(3) else None
+            if not start:
+                continue
+            entry = {"port": start, "proto": proto,
+                     "from": "parsed", "via": "iptables"}
+            if end and end != start:
+                entry["range"] = [start, end]
+            if not _already_open(start, proto):
+                result["open_ports"].append(entry)
 
     no_tool = "no recognised firewall tool" in text
     if no_tool:
@@ -1023,14 +1070,44 @@ def parse_users(lines) -> dict:
 
 
 def parse_sshd_config(lines) -> dict:
+    """Parse `sshd -T` / sshd_config output into the settings that matter.
+
+    MATCH BLOCKS ARE CONDITIONAL AND MUST NOT OVERWRITE THE GLOBAL VALUE.
+    `Match User backup` opens a block whose settings apply only to matching
+    sessions. An earlier version kept assigning every `Key value` it saw, so
+
+        PasswordAuthentication no      # global
+        Match User backup
+            PasswordAuthentication yes # only for that user
+
+    reported `password_authentication: yes` — i.e. the documentation claimed
+    password logins were enabled on a host that disables them for everyone. The
+    global value is what the audit means to describe, so assignment stops at the
+    first `Match`.
+
+    The Match-scoped values are still recorded under `match_blocks`, because "this
+    host allows passwords for one specific user" is worth knowing; it just must not
+    masquerade as the global setting.
+    """
     settings = {}
+    match_blocks = []
+    in_match = False
     for line in lines:
         stripped = line.strip()
         if not stripped or stripped.startswith(("!!!", "[")):
             continue
+        # `Match ` opens a conditional block; bare `Match all` also ends it, but the
+        # header itself is enough to know the global section is over.
+        if re.match(r"^match\b", stripped, re.I):
+            in_match = True
+            match_blocks.append(stripped)
+            continue
         fields = stripped.split(None, 1)
         if len(fields) == 2:
-            settings[fields[0].lower()] = fields[1].strip()
+            if in_match:
+                match_blocks.append(stripped)
+            else:
+                settings[fields[0].lower()] = fields[1].strip()
     return {
         "port": _to_int(settings.get("port")) or 22,
         "permit_root_login": settings.get("permitrootlogin"),
@@ -1040,6 +1117,7 @@ def parse_sshd_config(lines) -> dict:
         "max_auth_tries": _to_int(settings.get("maxauthtries")),
         "allow_users": settings.get("allowusers"),
         "allow_groups": settings.get("allowgroups"),
+        "match_blocks": match_blocks,
         "raw": settings,
     }
 
@@ -1114,6 +1192,102 @@ def parse_compose_files(lines) -> list:
     return [line.strip() for line in lines
             if line.strip() and not line.strip().startswith(("[", "---", "!!!"))]
 
+
+def parse_compose_secret_hygiene(lines) -> dict:
+    """Parse `compose_secret_hygiene`: compose secrets by SHAPE only.
+
+    The collector never prints a literal secret — it prints the key name and a
+    verdict (``ref=${VAR}``, ``ref=none verdict=LITERAL len=N``). This parser turns
+    that into counts the docs can act on:
+
+    * ``literal``  — secrets hardcoded in a compose file, i.e. a real finding;
+    * ``variable`` — secrets correctly referenced from .env, not a finding;
+    * ``missing_env`` — a compose file that references variables while no .env sits
+      beside it. The reference resolves to empty at run time, which breaks the
+      service on restore, so it is reported separately from the secrecy question.
+    """
+    files = []
+    current = None
+    literal = 0
+    variable = 0
+    placeholder = 0
+    missing_env = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("--- file "):
+            current = {"path": stripped[len("--- file "):].strip(),
+                       "env_present": None, "env_keys": [], "secrets": []}
+            files.append(current)
+            continue
+        if current is None:
+            continue
+        if stripped.startswith("env_file="):
+            current["env_present"] = "present=yes" in stripped.replace(" ", "")
+            continue
+        if stripped.startswith("env_keys="):
+            raw = stripped[len("env_keys="):].strip()
+            current["env_keys"] = [k for k in raw.split(",") if k.strip()]
+            continue
+        if stripped.startswith("secret_key="):
+            # The collector writes:
+            #   secret_key=NAME<TAB>ref=${VAR}
+            #   secret_key=NAME<TAB>ref=none verdict=LITERAL len=32
+            #   secret_key=NAME<TAB>ref=nested-or-empty
+            # A plain split on "=" is wrong: a `${VAR:-default=x}` reference
+            # contains "=" itself, so the value must be taken from the marker that
+            # follows the name, not by splitting the whole tail.
+            tail = stripped[len("secret_key="):]
+            name = tail.split()[0] if tail.split() else ""
+            rest = tail[len(name):]
+            ref_match = re.search(r"ref=(\S+)", rest)
+            verdict_match = re.search(r"verdict=(\S+)", rest)
+            len_match = re.search(r"\blen=(\d+)", rest)
+            ref = ref_match.group(1) if ref_match else ""
+            # A value is a variable reference when it starts with `$`; that is the
+            # only case where the collector echoes it back.
+            if verdict_match:
+                # The collector writes the verdict as `LITERAL` in capitals (it is a
+                # flag in the report) while the other values are lowercase. Normalise
+                # so the counting below cannot miss one spelling.
+                verdict = verdict_match.group(1).strip().lower()
+            elif ref.startswith("$"):
+                verdict = "variable"
+            else:
+                verdict = "literal"
+            entry = {
+                "key": name,
+                "ref": ref,
+                "verdict": verdict,
+                "length": _to_int(len_match.group(1)) if len_match else None,
+            }
+            current["secrets"].append(entry)
+            if verdict == "variable":
+                variable += 1
+            elif verdict == "literal-placeholder":
+                placeholder += 1
+            elif verdict in ("literal", "literal-with-interpolation"):
+                literal += 1
+            continue
+        if stripped.startswith("compose_files_scanned="):
+            continue
+
+    # A compose file with ${VAR} references but no .env beside it will resolve them
+    # to empty strings. That is a restore-time breakage, not a secrecy problem.
+    for item in files:
+        if item["env_present"] is False and any(
+                s["verdict"] == "variable" for s in item["secrets"]):
+            missing_env.append(item["path"])
+
+    return {
+        "files": files,
+        "file_count": len(files),
+        "secrets_total": literal + variable + placeholder,
+        "secrets_literal": literal,
+        "secrets_variable": variable,
+        "secrets_placeholder": placeholder,
+        "files_missing_env": missing_env,
+        "secure": literal == 0,
+    }
 
 def split_legacy_system_info(lines: list) -> dict:
     """The original audit.sh dumps hostnamectl+lscpu+free+df+uptime into one section.
@@ -1198,6 +1372,7 @@ def parse_wireguard_in_containers(lines) -> list:
         if stripped.startswith("peer:"):
             current["peers"].append({
                 "public_key": stripped.split(":", 1)[1].strip(), "allowed_ips": [],
+                "latest_handshake": None,
             })
             continue
         # Interface lines, in either form collect.sh emits. This MUST come before
@@ -1267,6 +1442,14 @@ def parse_wireguard_in_containers(lines) -> list:
                 ip.strip() for ip in value.split(",") if ip.strip()]
         elif key == "endpoint" and current["peers"]:
             current["peers"][-1]["endpoint"] = value
+        elif key == "latest handshake" and current["peers"]:
+            # `wg show` prints e.g. "latest handshake: 33 seconds ago", or
+            # "latest handshake: 2 days, 4 hours, 11 minutes ago". Kept as the raw
+            # phrase: the value answers "is this peer alive?", and converting it to
+            # an age would make the answer depend on when the audit was parsed
+            # rather than when it was collected. A peer with no handshake yet omits
+            # the line entirely, which is itself the signal (recently added).
+            current["peers"][-1]["latest_handshake"] = value
     return containers
 
 
@@ -1359,6 +1542,7 @@ PARSERS = {
     "docker_inspect_summary": parse_docker_inspect,
     "docker_container_env_keys": parse_env_keys,
     "docker_compose_files": parse_compose_files,
+    "compose_secret_hygiene": parse_compose_secret_hygiene,
     "docker_compose": lambda lines: parse_simple_list(lines, ()),
     "podman_ps": parse_docker_ps,
     "podman_images": parse_docker_images,
@@ -1409,6 +1593,67 @@ INFORMATIONAL_SECTIONS = ["docker_version", "docker_compose", "system_reboot",
                           "docker_container_env_keys", "systemd_failed"]
 
 
+def _raw_section_text(sections: dict, name: str) -> str:
+    """The raw text of one section, or "" when it is absent."""
+    return "\n".join(sections.get(name) or [])
+
+
+# A section can be ABSENT for two very different reasons:
+#
+#   * the collector tried and failed, or the tool it needs is not installed — a real
+#     gap the reader should know about;
+#   * the host has nothing of that kind at all, so there was nothing to collect.
+#
+# `sections_missing` used to list both, so the coverage page showed "1 section
+# missing" against three hosts whose audits were in fact complete. The three flagged
+# cases, verified against the captures:
+#
+#   two hosts   : `wg` is NOT INSTALLED on the host, so the collector's `if have wg`
+#                 block emits nothing at all. cdn runs WireGuard INSIDE a container
+#                 and that is captured in `wireguard_in_containers`; the other has no
+#                 WireGuard anywhere.
+#   one host    : Docker is NOT INSTALLED, so `docker ps -aq` yields nothing and the
+#                 inspect loop has nothing to iterate over.
+#
+# Each rule below is derived from a marker the collector ALREADY writes, rather than
+# from a guess, so the inference cannot drift from the collector's own logic.
+def _not_applicable_sections(sections: dict) -> set:
+    """Sections that are legitimately absent because the host lacks the subject.
+
+    Returns the set of section names whose absence must NOT be reported as a gap.
+    """
+    na = set()
+
+    # WireGuard on the host. The collector wraps its whole host-WireGuard block in
+    # `if have wg`, so when `wg` is missing the section simply does not exist — there
+    # is no empty section and no marker of its own. The evidence lives in
+    # `routing_capture`, which always prints a `=== WireGuard ===` block and writes
+    # `# [wg не установлен / not installed]` when the tool is absent.
+    routing = _raw_section_text(sections, "routing_capture")
+    wg_missing = bool(re.search(r"wg\s+не\s+установлен", routing, re.I)) \
+        or bool(re.search(r"\[\s*wg\s+not\s+installed\s*\]", routing, re.I))
+    if wg_missing:
+        na.update({"wireguard_status", "wireguard_configs"})
+
+    # Docker. `collect.sh` emits `[docker not installed]` inside `docker_ps` instead
+    # of running the rest of the Docker block, so `docker_inspect_summary` is never
+    # created. Everything Docker-shaped is then N/A, not missing.
+    docker_ps_text = _raw_section_text(sections, "docker_ps")
+    docker_missing = "[docker not installed]" in docker_ps_text.lower()
+    if docker_missing:
+        na.update({"docker_inspect_summary", "docker_container_env_keys",
+                   "docker_version", "docker_compose", "docker_compose_files",
+                   "docker_images", "docker_networks", "docker_volumes",
+                   "docker_info", "compose_secret_hygiene"})
+
+    # Podman, by the same shape.
+    podman_ps_text = _raw_section_text(sections, "podman_ps")
+    if "[podman not installed]" in podman_ps_text.lower():
+        na.update({"podman_images"})
+
+    return na
+
+
 def parse_text(text: str, label: str, source: str = "") -> dict:
     sections, order, legacy = split_sections(text)
     parsers = PARSERS
@@ -1430,6 +1675,12 @@ def parse_text(text: str, label: str, source: str = "") -> dict:
 
     expected = DESIRABLE_SECTIONS if not legacy else \
         [name for name in DESIRABLE_SECTIONS if name not in LEGACY_UNAVAILABLE]
+
+    # Sections the host has no reason to produce are removed from the expectation
+    # BEFORE reporting, so they are neither warned about nor listed as missing. They
+    # are reported separately in `sections_not_applicable` for transparency.
+    not_applicable = _not_applicable_sections(sections)
+    expected = [name for name in expected if name not in not_applicable]
 
     warnings = []
     for section in expected:
@@ -1456,6 +1707,10 @@ def parse_text(text: str, label: str, source: str = "") -> dict:
         "format": "legacy-audit.sh" if legacy else "collect.sh",
         "sections_found": [name for name in order if name != "preamble"],
         "sections_missing": [name for name in expected if name not in sections],
+        # Absent because the host has no subject for them, not because collection
+        # failed. Kept in the output so the distinction is auditable rather than
+        # simply invisible.
+        "sections_not_applicable": sorted(not_applicable),
         "warnings": warnings,
         "parsed": parsed,
         "facts": facts,

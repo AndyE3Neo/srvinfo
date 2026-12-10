@@ -16,6 +16,12 @@
     wrapped key                 RSA-4096-OAEP-SHA256, обычно 512 байт
     IV                          16 байт, AES-CBC
     ciphertext                  AES-256-CBC, PKCS#7 padding
+    tag                         HMAC-SHA256, 32 байта, в КОНЦЕ файла
+
+    Поддерживается ТОЛЬКО этот формат (v2). Архивы v1 — те, где мастер-ключ был
+    32 байта и тега не было, — намеренно НЕ читаются: без HMAC повреждение
+    шифротекста не обнаруживается, и восстановление молча вернуло бы неверные
+    данные. Перевыпустите такой архив текущей версией secure_backup.sh.
 
 Использование:
     python tools/decrypt_backup.py --key backup-keys/backup-private.pem FILE
@@ -77,9 +83,8 @@ def decrypt_blob(blob: bytes, private_pem: bytes) -> bytes:
     ciphertext tampering is a real scenario. Verifying the tag BEFORE decryption
     means damaged data never reaches AES, which rules out a padding oracle.
 
-    Совместимость: v1 (без тега) распознаётся по длине развёрнутого ключа —
-    32 байта вместо 64. Он читается, но НЕ аутентифицирован; это осознанное
-    исключение, чтобы уже снятые бэкапы остались восстановимыми.
+    v1 archives (32-byte master key, no tag) are REFUSED, not tolerated. They
+    cannot be authenticated, so a restore could silently return corrupted data.
     """
     hashes, serialization, padding, Cipher, algorithms, modes = _load_crypto()
 
@@ -122,29 +127,39 @@ def decrypt_blob(blob: bytes, private_pem: bytes) -> bytes:
             f"Либо это не тот приватный ключ, либо файл изменён. "
             f"Подмена данных тоже даёт эту ошибку — так и задумано.") from exc
 
-    # --- разбор версии по длине ключа
-    if len(master_key) == 64:
-        # v2: аутентифицированный формат.
-        ciphertext, expected_tag = rest[:-32], rest[-32:]
-        if len(expected_tag) != 32 or len(ciphertext) < 16:
-            raise ValueError(
-                f"файл слишком короткий для формата v2: {len(blob)} байт. "
-                f"Он обрезан при передаче.")
-        aes_key, mac_key = master_key[:32], master_key[32:]
-        authenticated = blob[:-32]
-        actual_tag = hmac.new(mac_key, authenticated, hashlib.sha256).digest()
-        # compare_digest: сравнение с постоянным временем, чтобы тег нельзя было
-        # подобрать по времени ответа.
-        if not hmac.compare_digest(actual_tag, expected_tag):
-            raise ValueError(
-                "HMAC verification failed: archive was tampered with or corrupted")
-    elif len(master_key) == 32:
-        # v1: без тега. Читается для совместимости, но НЕ проверяется.
-        aes_key, ciphertext = master_key, rest
-    else:
+    # --- format version, decided by the wrapped key length
+    #
+    # ONLY v2 IS ACCEPTED. A 32-byte master key means a v1 archive, which carries no
+    # HMAC and therefore cannot be authenticated: a single flipped bit inside a
+    # non-final CBC block leaves PKCS#7 padding valid and the corrupted plaintext
+    # decrypts "successfully". These files travel over plain FTP, so silent
+    # corruption is not hypothetical, and a restore that quietly returns wrong data
+    # is worse than a restore that refuses.
+    #
+    # v1 support was removed deliberately, with archives in hand — see
+    # docs/backups.md for the migration note. There is no flag to re-enable it:
+    # an opt-in switch would be the very hole it closes.
+    if len(master_key) != 64:
         raise ValueError(
-            f"развёрнутый ключ неожиданной длины: {len(master_key)} байт "
-            f"(ожидалось 32 для v1 или 64 для v2)")
+            f"формат v1 не поддерживается: развёрнутый ключ {len(master_key)} байт "
+            f"вместо 64. Архив снят старой версией secure_backup.sh, до появления "
+            f"HMAC, и не может быть аутентифицирован. Перевыпустите его текущей "
+            f"версией: / v1 format is not supported (no HMAC). Re-take this archive "
+            f"with the current secure_backup.sh.")
+
+    ciphertext, expected_tag = rest[:-32], rest[-32:]
+    if len(expected_tag) != 32 or len(ciphertext) < 16:
+        raise ValueError(
+            f"файл слишком короткий для формата v2: {len(blob)} байт. "
+            f"Он обрезан при передаче.")
+    aes_key, mac_key = master_key[:32], master_key[32:]
+    authenticated = blob[:-32]
+    actual_tag = hmac.new(mac_key, authenticated, hashlib.sha256).digest()
+    # compare_digest: сравнение с постоянным временем, чтобы тег нельзя было
+    # подобрать по времени ответа.
+    if not hmac.compare_digest(actual_tag, expected_tag):
+        raise ValueError(
+            "HMAC verification failed: archive was tampered with or corrupted")
 
     decryptor = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).decryptor()
     padded = decryptor.update(ciphertext) + decryptor.finalize()
@@ -194,9 +209,28 @@ def main(argv=None) -> int:
         return 0
 
     if args.out:
-        with open(args.out, "wb") as fh:
-            fh.write(plain)
-        sys.stderr.write(f"Записано: {args.out}\n")
+        # ВЫХОДНОЙ ФАЙЛ СОДЕРЖИТ СЕКРЕТЫ. Это расшифрованный tar.gz: приватные
+        # ключи WireGuard, .env с паролями. С umask по умолчанию (022) Python
+        # создаёт файл 0644, то есть читаемым для любого пользователя машины —
+        # шифрование архива обесценивается одним `open(..., "wb")`.
+        #
+        # THE OUTPUT HOLDS SECRETS. This is the decrypted tar.gz: WireGuard private
+        # keys, .env files with passwords. Under the default umask (022) Python
+        # creates it 0644, readable by every account on the machine, which undoes
+        # the archive encryption with one `open(..., "wb")`.
+        #
+        # The umask is set immediately before the write and restored afterwards, so
+        # it cannot leak into unrelated code that runs later.
+        previous_umask = os.umask(0o077)
+        try:
+            with open(args.out, "wb") as fh:
+                fh.write(plain)
+            # umask only governs CREATION. A file that already existed keeps its old
+            # mode, so it is enforced explicitly as well.
+            os.chmod(args.out, 0o600)
+        finally:
+            os.umask(previous_umask)
+        sys.stderr.write(f"Записано: {args.out} (права 0600)\n")
     else:
         sys.stdout.buffer.write(plain)
     return 0

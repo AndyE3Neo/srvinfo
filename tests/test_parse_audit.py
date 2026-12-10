@@ -158,6 +158,33 @@ check("sshd root login", sshd["permit_root_login"], "no")
 check("sshd password auth", sshd["password_authentication"], "no")
 check("sshd allow users", sshd["allow_users"], "ops")
 
+# ---------------------------------------------------------------- sshd Match
+# `Match` opens a CONDITIONAL block. Settings inside it apply only to matching
+# sessions and must not overwrite the global value: doing so made a host that
+# disables passwords for everyone read as `password_authentication: yes`.
+_MATCH_SSHD = parse_audit.parse_sshd_config([
+    "port 22",
+    "passwordauthentication no",
+    "permitrootlogin no",
+    "Match User backup",
+    "    passwordauthentication yes",
+    "    permitrootlogin yes",
+    "Match all",
+    "maxauthtries 3",
+])
+check("sshd: a Match block does not override the global password setting",
+      _MATCH_SSHD["password_authentication"], "no")
+check("sshd: a Match block does not override the global root-login setting",
+      _MATCH_SSHD["permit_root_login"], "no")
+# A setting that appears ONLY after `Match all` is global again by sshd rules, but
+# the parser deliberately stops at the first `Match`: reported as scoped, never as
+# global. Understating a protection is the safe failure; overstating is not.
+check("sshd: post-Match settings are not promoted to global",
+      _MATCH_SSHD["max_auth_tries"], None)
+check_true("sshd: the Match blocks are still recorded for the reader",
+           len(_MATCH_SSHD["match_blocks"]) >= 3)
+
+
 wg = edge["parsed"]["wireguard_status"]
 check("wg interface count", len(wg["interfaces"]), 1)
 check("wg iface name", wg["interfaces"][0]["name"], "wg0")
@@ -228,10 +255,90 @@ check_true("legacy warns about the collector used",
 check("legacy missing sections", db["sections_missing"], [])
 check_true("new-format audit has no missing sections", edge["sections_missing"] == [])
 
+
+# ================================================ not-applicable (N/A) sections
+# A section can be absent because the host has NO SUCH SUBJECT, not because collection
+# failed. Reporting both as "missing" put a gap against three hosts whose audits were
+# in fact complete. The rules read markers the collector already writes, so the
+# inference cannot drift from the collector's own logic.
+
+# --- wg not installed: the marker lives in routing_capture
+WG_ABSENT = """@@@SECTION AUDIT-META@@@
+collector_version=2.4.0
+@@@END AUDIT-META@@@
+@@@SECTION routing_capture@@@
+=== host ===
+=== WireGuard ===
+# [wg не установлен / not installed]
+@@@END routing_capture@@@
+@@@SECTION docker_ps@@@
+NAMES  IMAGE  STATUS  PORTS
+adguard  adguard/adguardhome:latest  Up 2 days
+@@@END docker_ps@@@
+"""
+na = parse_audit.parse_text(WG_ABSENT, "wgless")
+check_true("wg absent: wireguard_status is not reported as missing",
+           "wireguard_status" not in na["sections_missing"])
+check_true("wg absent: wireguard_configs is not reported as missing",
+           "wireguard_configs" not in na["sections_missing"])
+check_true("wg absent: it is listed as not applicable instead",
+           "wireguard_status" in na["sections_not_applicable"])
+check_true("wg absent: no 'section not present' warning for wireguard_status",
+           not any("wireguard_status" in w for w in na["warnings"]))
+# Docker IS installed here, so nothing Docker-shaped may be suppressed.
+check_true("wg absent: docker_inspect_summary is still a real gap",
+           "docker_inspect_summary" in na["sections_missing"])
+
+# The English spelling is accepted too.
+na_en = parse_audit.parse_text(
+    WG_ABSENT.replace("[wg не установлен / not installed]", "[wg not installed]"),
+    "wgless-en")
+check_true("wg absent (English marker): still recognised",
+           "wireguard_status" in na_en["sections_not_applicable"])
+
+# A host WITH wg must suppress nothing: the ordinary gap logic still applies.
+WG_PRESENT = WG_ABSENT.replace("# [wg не установлен / not installed]",
+                               "interface: wg0\n  listening port: 51820")
+na2 = parse_audit.parse_text(WG_PRESENT, "wghost")
+check("wg present: nothing is not-applicable", na2["sections_not_applicable"], [])
+check_true("wg present: a genuinely absent wireguard_status IS a gap",
+           "wireguard_status" in na2["sections_missing"])
+
+# --- Docker not installed: the marker lives in docker_ps
+DOCKER_ABSENT = """@@@SECTION AUDIT-META@@@
+collector_version=2.4.0
+@@@END AUDIT-META@@@
+@@@SECTION docker_ps@@@
+[docker not installed]
+@@@END docker_ps@@@
+"""
+na3 = parse_audit.parse_text(DOCKER_ABSENT, "dockerless")
+for _section in ("docker_inspect_summary", "docker_container_env_keys",
+                 "docker_version", "docker_images", "docker_networks",
+                 "docker_volumes", "docker_info"):
+    check_true(f"docker absent: {_section} is not applicable",
+               _section in na3["sections_not_applicable"])
+    check_true(f"docker absent: {_section} is not reported as missing",
+               _section not in na3["sections_missing"])
+# WireGuard is unrelated and must NOT be suppressed by the Docker rule.
+check_true("docker absent: wireguard_status is unaffected",
+           "wireguard_status" not in na3["sections_not_applicable"])
+
+# A host WITH docker: an absent inspect section is still a real gap.
+DOCKER_PRESENT = DOCKER_ABSENT.replace("[docker not installed]",
+                                       "NAMES  IMAGE  STATUS  PORTS\nadguard  "
+                                       "adguard/adguardhome:latest  Up 2 days")
+na4 = parse_audit.parse_text(DOCKER_PRESENT, "dockerhost")
+check_true("docker present: an absent inspect section IS still a gap",
+           "docker_inspect_summary" in na4["sections_missing"])
+check("docker present: nothing is not-applicable", na4["sections_not_applicable"], [])
+
 # ================================================================ robustness
 empty = parse_audit.parse_text("", "empty-host")
 check("empty parse has no facts", empty["facts"]["listening"], None)
 check("empty parse warns", len(empty["sections_missing"]), len(parse_audit.DESIRABLE_SECTIONS))
+# The N/A logic must not swallow everything on input that has no markers at all.
+check("empty input: not-applicable is empty", empty["sections_not_applicable"], [])
 
 garbage = parse_audit.parse_text("@@@SECTION listening_ports@@@\nnot a socket line\n@@@END listening_ports@@@\n",
                                  "garbage")
@@ -399,6 +506,57 @@ check("ufw off + iptables on: both tools reported",
       sorted(t["name"] for t in fw_ipt["tools"]), ["iptables", "ufw"])
 check("ufw off + iptables on: port from iptables rule",
       [p["port"] for p in fw_ipt["open_ports"]], [22])
+
+# ---------------------------------------------------------------- firewall proto
+# DEDUPE BY (port, proto), NOT BY PORT. `53/tcp` and `53/udp` are different
+# services; keying on the port alone dropped whichever came second, so a host
+# allowing only UDP/53 looked like it also allowed TCP/53.
+_PROTO_FW = parse_audit.parse_firewall([
+    "Chain INPUT (policy ACCEPT)",
+    "ACCEPT     udp  --  0.0.0.0/0  0.0.0.0/0   udp dpt:53",
+    "ACCEPT     tcp  --  0.0.0.0/0  0.0.0.0/0   tcp dpt:53",
+])
+check("firewall: one port on two protocols yields TWO entries",
+      sorted((p["port"], p["proto"]) for p in _PROTO_FW["open_ports"]),
+      [(53, "tcp"), (53, "udp")])
+
+# The protocol must come from the LINE. It was hardcoded "tcp", and the real fleet
+# has 47 `udp dpt:` rules against 32 `tcp dpt:` — so most rules were mislabelled.
+_UDP_FW = parse_audit.parse_firewall([
+    "Chain INPUT (policy ACCEPT)",
+    "0 0 ACCEPT 17 -- !br-x br-x 0.0.0.0/0 10.42.42.42 udp dpt:51861",
+])
+check("firewall: a udp rule is recorded as udp, not tcp",
+      _UDP_FW["open_ports"][0]["proto"], "udp")
+check("firewall: the udp port number is kept",
+      _UDP_FW["open_ports"][0]["port"], 51861)
+
+# Port RANGES (`dpts:start:end`) were not parsed at all and the rule vanished.
+_RANGE_FW = parse_audit.parse_firewall([
+    "Chain INPUT (policy ACCEPT)",
+    "ACCEPT  tcp  --  0.0.0.0/0  0.0.0.0/0  tcp dpts:8000:8100",
+])
+check("firewall: a port range is not lost",
+      len(_RANGE_FW["open_ports"]), 1)
+check("firewall: a range keeps its start port",
+      _RANGE_FW["open_ports"][0]["port"], 8000)
+check("firewall: a range records both ends",
+      _RANGE_FW["open_ports"][0].get("range"), [8000, 8100])
+
+# A single port must NOT carry a bogus `range` key: downstream code tests for its
+# presence to decide whether to render "8000-8100".
+check_true("firewall: a single port has no range key",
+           "range" not in _UDP_FW["open_ports"][0])
+
+# `-A INPUT -p udp --dport` is the iptables-save / hand-written form, not the -L
+# listing; it must be understood too.
+_SAVE_FW = parse_audit.parse_firewall([
+    "Chain INPUT (policy ACCEPT)",
+    "-A INPUT -p udp -m udp --dport 41641 -j ACCEPT",
+])
+check("firewall: the iptables-save --dport form is parsed",
+      [(p["port"], p["proto"]) for p in _SAVE_FW["open_ports"]], [(41641, "udp")])
+
 
 # The genuinely alarming case: tools installed, all of them inactive.
 ALL_INACTIVE = """--- ufw
@@ -671,6 +829,96 @@ for _label, _lines, _expected in RULE_DENY_CASES:
     _fw = parse_audit.parse_firewall(_lines)
     check(f"rule-based default-deny: {_label}", _fw["default_deny"], _expected)
 
+# ============================================== compose secret hygiene (v2.5.0)
+# `compose_secret_hygiene` reports whether a compose file stores a secret as a
+# literal (bad) or as a ${VAR} reference resolved from .env (good). The parser's job
+# is to turn that into counts the docs can act on, and — critically — to never
+# receive or reproduce a value.
+
+_HYGIENE_SAMPLE = [
+    "--- file /root/docker-compose.yml",
+    "env_file=/root/.env present=yes",
+    "env_keys=POSTGRES_PASSWORD,DB_USER,GRAFANA_TOKEN,",
+    "secret_key=POSTGRES_PASSWORD\tref=${POSTGRES_PASSWORD}",
+    "secret_key=GRAFANA_TOKEN\tref=none verdict=LITERAL len=32",
+    "secret_key=SMTP_PASSWORD\tref=none verdict=literal-placeholder len=11",
+    "secret_key=API_KEY\tref=nested-or-empty",
+    "--- file /opt/app/compose.yaml",
+    "env_file=/opt/app/.env present=no",
+    "secret_key=REDIS_PASSWORD\tref=${REDIS_PASSWORD}",
+    "compose_files_scanned=2",
+    "compose_secrets_literal=2",
+    "compose_verdict=INSECURE",
+]
+_hy = parse_audit.parse_compose_secret_hygiene(_HYGIENE_SAMPLE)
+
+check("hygiene: files parsed", _hy["file_count"], 2)
+check("hygiene: two literal secrets counted",
+      _hy["secrets_literal"], 2)                       # GRAFANA_TOKEN + API_KEY
+check("hygiene: two variable references counted",
+      _hy["secrets_variable"], 2)                      # POSTGRES_PASSWORD + REDIS
+check("hygiene: one placeholder counted", _hy["secrets_placeholder"], 1)
+check("hygiene: the host is insecure", _hy["secure"], False)
+check("hygiene: .env presence is recorded per file",
+      [f["env_present"] for f in _hy["files"]], [True, False])
+check("hygiene: a ${VAR} reference with no .env is flagged",
+      _hy["files_missing_env"], ["/opt/app/compose.yaml"])
+check("hygiene: the .env key NAMES are captured",
+      _hy["files"][0]["env_keys"],
+      ["POSTGRES_PASSWORD", "DB_USER", "GRAFANA_TOKEN"])
+
+# The verdict arrives in mixed case: `LITERAL` from the collector's flag, lowercase
+# elsewhere. Counting is case-sensitive only if the normalisation is missing, which
+# silently reported zero findings on a file that had one.
+check("hygiene: an uppercase LITERAL verdict is normalised",
+      find(_hy["files"][0]["secrets"], key="GRAFANA_TOKEN")["verdict"], "literal")
+check("hygiene: a literal is reported by LENGTH, never by value",
+      find(_hy["files"][0]["secrets"], key="GRAFANA_TOKEN")["length"], 32)
+
+# A `${VAR:-default=secret}` reference holds a real secret in its fallback. The
+# collector reduces it to `${VAR}` before printing, so the parser must never see the
+# fallback — but if one ever arrived, it must not become the "ref" value.
+_fb = parse_audit.parse_compose_secret_hygiene([
+    "--- file /srv/x/docker-compose.yml",
+    "env_file=/srv/x/.env present=yes",
+    "secret_key=DB_PASS\tref=${DB_PASS}",
+])
+check("hygiene: a reduced fallback reference stays a variable, not a literal",
+      _fb["secrets_variable"], 1)
+check("hygiene: the fallback value is absent from the parsed result",
+      "default=secret" in repr(_fb), False)
+
+# A clean host: every secret is a reference.
+_clean = parse_audit.parse_compose_secret_hygiene([
+    "--- file /root/docker-compose.yml",
+    "env_file=/root/.env present=yes",
+    "secret_key=DB_PASSWORD\tref=${DB_PASSWORD}",
+    "compose_verdict=OK",
+])
+check("hygiene: a fully referenced file is secure", _clean["secure"], True)
+check("hygiene: no literal secrets on a clean host", _clean["secrets_literal"], 0)
+
+# No compose files at all is not a failure: it is a host that does not use compose.
+_none = parse_audit.parse_compose_secret_hygiene(["[no compose file found]"])
+check("hygiene: no compose files yields zero files", _none["file_count"], 0)
+check("hygiene: no compose files is not insecure", _none["secure"], True)
+
+# A host without Docker never runs the section at all, so its absence must be
+# reported as not-applicable rather than as a gap — the same rule the other Docker
+# sections follow.
+_na = parse_audit._not_applicable_sections({
+    "docker_ps": ["[docker not installed]"],
+})
+check_true("hygiene: absent on a host without Docker is not a gap",
+           "compose_secret_hygiene" in _na)
+check_true("hygiene: the section is desirable when Docker IS present",
+           "compose_secret_hygiene" in parse_audit.DESIRABLE_SECTIONS)
+check_true("hygiene: the legacy audit.sh cannot produce it",
+           "compose_secret_hygiene" in parse_audit.LEGACY_UNAVAILABLE)
+check_true("hygiene: the parser is registered",
+           "compose_secret_hygiene" in parse_audit.PARSERS)
+
+
 # ================================================================ discovery
 # Audits must be found by CONTENT, wherever the operator put them, and the label
 # must come from inside the file. A capture dropped in the project root under a name
@@ -935,6 +1183,37 @@ check_true("container wg: no non-tunnel interface was invented",
            not any(a["iface"] not in (None, "wg0") for a in phobos["addresses"]))
 check_true("container wg: private/preshared keys never stored",
            "private" not in str(phobos).lower() and "[REDACTED]" not in str(phobos))
+
+# ---------------------------------------------------------- latest handshake
+# The handshake answers "is this peer alive?", which is the difference between a
+# configured client and a working one. It was being discarded, so every peer looked
+# equally current. Kept as the raw phrase rather than an age, because converting it
+# would make the answer depend on when the audit was PARSED, not collected.
+_HANDSHAKE_WG = parse_audit.parse_wireguard_in_containers([
+    "--- container wiredash",
+    "configs: wg0.conf",
+    "interface: wg0",
+    "  public key: somekey",
+    "  listening port: 51825",
+    "peer: peerkey",
+    "  allowed ips: 10.66.77.2/32",
+    "  latest handshake: 33 seconds ago",
+    "peer: otherkey",
+    "  allowed ips: 10.66.77.3/32",
+    "  latest handshake: 2 days, 4 hours, 11 minutes ago",
+    "peer: newkey",
+    "  allowed ips: 10.66.77.4/32",
+])
+_hs_peers = _HANDSHAKE_WG[0]["peers"]
+check("container wg: a short handshake phrase is captured",
+      _hs_peers[0]["latest_handshake"], "33 seconds ago")
+check("container wg: a multi-part handshake phrase is captured whole",
+      _hs_peers[1]["latest_handshake"], "2 days, 4 hours, 11 minutes ago")
+# A peer that has never handshaked omits the line entirely; that absence is the
+# signal (a freshly added peer), so it must be None rather than a fake value.
+check("container wg: a peer with no handshake line stays None",
+      _hs_peers[2]["latest_handshake"], None)
+
 
 # An interface appearing in BOTH `ip -brief` and `ip a` forms must not produce a
 # contradictory record; the address set is what matters.

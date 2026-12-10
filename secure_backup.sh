@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  secure_backup.sh — encrypt locally, then upload to the FTP target
-#  Версия / Version: 1.4.0
+#  Версия / Version: 1.5.0
 #
 #  ЗАЧЕМ / WHY
 #    FTP-хранилище передаёт данные ОТКРЫТО (проверено: AUTH TLS объявлен, но
@@ -38,7 +38,7 @@
 # ==============================================================================
 set -uo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 
 # НАСТРОЙКИ НЕ ХРАНЯТСЯ ЗДЕСЬ. Этот файл лежит в ПУБЛИЧНОМ репозитории, поэтому
 # в нём нет ни адреса хранилища, ни логина, ни пароля, ни имён хостов владельца.
@@ -104,6 +104,19 @@ USAGE
 # Presets for "what is actually worth copying". Torrent cache is excluded on
 # purpose: it is re-downloadable and occupies gigabytes.
 #
+# СЕКРЕТЫ ЖИВУТ В ДВУХ МЕСТАХ, И ОБА НУЖНЫ ДЛЯ ВОССТАНОВЛЕНИЯ:
+#   docker-compose.yml — описывает сервисы, но пароли в нём ДОЛЖНЫ быть
+#                        ссылками ${VAR};
+#   .env               — здесь лежат сами значения. Без него ссылки ${VAR}
+#                        развернутся в пустую строку, и сервис поднимется с
+#                        пустым паролем (или не поднимется вовсе).
+# Поэтому .env копируется рядом с compose-файлом, но С ПРАВАМИ 600 и только
+# внутрь зашифрованного архива. Отдельно он не публикуется никогда.
+#
+# SECRETS LIVE IN TWO PLACES AND BOTH ARE NEEDED TO RESTORE: the compose file
+# describes the services (with ${VAR} references), and .env holds the values. A
+# restore without .env brings services up with empty credentials.
+#
 # ИМЕНОВАННЫЕ ТОМА DOCKER. Данные панелей лежат не в /opt, а в томах Docker —
 # их пути начинаются с /var/lib/docker/volumes/. Копировать только конфиг
 # установщика бессмысленно: ключи WireGuard, база панели и сертификаты живут
@@ -128,11 +141,12 @@ preset_paths() {
                      /var/lib/docker/volumes/phoboswg_phobos_certs_data/_data ;;
     adguard)       printf '%s\n' /root/adguardhome ;;
     torrserver)    printf '%s\n' /root/torrserv ;;
-    traefik)       printf '%s\n' /root/traefik /root/docker-compose.yml ;;
+    traefik)       printf '%s\n' /root/traefik /root/docker-compose.yml /root/.env ;;
     wiredash)      printf '%s\n' /root/wire-dash ;;
     awg)           printf '%s\n' /root/awg /etc/wireguard /opt/Phobos ;;
     dockercfg)     printf '%s\n' \
                      /root/docker-compose.yml \
+                     /root/.env \
                      /root/docker-backup \
                      /var/lib/docker/volumes/root_dockhand_data/_data ;;
     *) return 1 ;;
@@ -186,6 +200,79 @@ preflight() {
 
   have tar  || warn "tar не найден; можно копировать только отдельные файлы"
   have gzip || warn "gzip не найден; архивы будут без сжатия"
+}
+
+# ------------------------------------------------------------------ secret hygiene
+# Перед архивированием проверяется ГИГИЕНА СЕКРЕТОВ в compose-файлах, а не их
+# содержимое: значения не печатаются никогда, только вердикт.
+#
+# A compose file that hardcodes `POSTGRES_PASSWORD: hunter2` puts that password
+# into every archive forever, and `docker-compose.yml` is frequently committed to
+# git as well. The archive is encrypted, so this is not a leak by itself — but the
+# same file is usually ALSO in a repo, which is not encrypted. Warning here is what
+# turns "we'll fix it later" into a visible finding.
+#
+# Проверка ничего не блокирует: остановить бэкап из-за гигиены значило бы
+# оставить хост вообще без копии, что хуже. Она только сообщает.
+check_secret_hygiene() {
+  local findings=0 file value verdict
+  for file in "$@"; do
+    [ -f "$file" ] || continue
+    case "$(basename "$file")" in
+      docker-compose.y*ml|compose.y*ml) ;;
+      *) continue ;;
+    esac
+    # Only secret-shaped keys; the value is inspected but never printed.
+    while IFS='|' read -r key value; do
+      [ -n "$key" ] || continue
+      value="$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+                                     -e "s/^[\"']//" -e "s/[\"']\$//")"
+      [ -n "$value" ] || continue
+      case "$value" in
+        '${'*)
+          # A ${VAR} reference with a FALLBACK — `${DB_PASS:-hunter2}` — still
+          # hardcodes the secret in the compose file; it merely also has a
+          # variable. The default is used whenever .env is missing, which is
+          # exactly the restore case. Only a bare reference with no default is
+          # acceptable.
+          case "$value" in
+            *':-'*|*':='*|*':?'*)
+              findings=$((findings + 1))
+              warn "$file: $key — у ссылки есть значение по умолчанию (-/=/?), оно хранит секрет открытым текстом; оставьте только \${$key}"
+              ;;
+          esac
+          continue ;;
+        '$'*) continue ;;   # bare variable reference: correct, nothing to report
+      esac
+      findings=$((findings + 1))
+      warn "секрет в открытом виде в $file: $key — вынесите в .env как \${$key}"
+    done <<SECRET_KEYS
+$(grep -hE '^[[:space:]]*-?[[:space:]]*[A-Za-z_][A-Za-z0-9_.-]*[[:space:]]*[:=]' "$file" 2>/dev/null \
+  | grep -iE '(pass(word|wd)?|secret|token|api[_-]?key|apikey|credential|auth|private[_-]?key|access[_-]?key|psk)' \
+  | sed -E -e 's/^[[:space:]]*-?[[:space:]]*//' -e 's/[[:space:]]*[:=][[:space:]]*/|/' \
+  | awk -F'|' '{v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); gsub(/^["\x27]|["\x27]$/,"",v);
+                if (v != "" && v !~ /^\$/) print $1"|"v}')
+SECRET_KEYS
+  done
+  [ "$findings" -eq 0 ] && return 0
+  warn "найдено $findings секрет(ов) в открытом виде — см. предупреждения выше"
+  return 0
+}
+
+# .env несёт сами значения, поэтому права на него важны не меньше, чем на ключ:
+# читаемый всем файл с паролями обесценивает шифрование архива.
+check_env_permissions() {
+  local envfile mode
+  for envfile in "$@"; do
+    case "$(basename "$envfile")" in .env) ;; *) continue ;; esac
+    [ -f "$envfile" ] || continue
+    mode="$(stat -c '%a' "$envfile" 2>/dev/null || echo '?')"
+    case "$mode" in
+      600|400) ;;
+      *) warn "права на $envfile = $mode, ожидалось 600 (файл с паролями): chmod 600 $envfile" ;;
+    esac
+  done
+  return 0
 }
 
 read_conf() {
@@ -248,8 +335,13 @@ read_conf() {
 #   'VPSB' | 8 ASCII digits = wrapped length | wrapped | IV(16) | ciphertext
 #         | HMAC-SHA256 tag (32)
 #
-# Совместимость: v1 (ключ 32 байта, без тега) читается decrypt_backup.py — там
-# нет тега, и это распознаётся по длине развёрнутого ключа.
+# СОВМЕСТИМОСТЬ С v1 УДАЛЕНА. Старый формат (32-байтный ключ, без тега) больше
+# не читается ни этим скриптом, ни decrypt_backup.py: незачем создавать архивы,
+# которые потом нельзя проверить. Всё, что снято с v1.5.0, аутентифицируется.
+#
+# BACKWARD COMPATIBILITY WITH v1 IS GONE. The old format (32-byte key, no tag) is
+# no longer read by this script or decrypt_backup.py. Archives taken before v1.5.0
+# cannot be authenticated and must be re-taken; see docs/backups.md.
 encrypt_file() {
   local src="$1" out="$2" tmpdir
   tmpdir="$(mktemp -d)" || die "не создать временный каталог"
@@ -328,10 +420,31 @@ upload_file() {
 # ------------------------------------------------------------------ retention
 # Ротация ЗДЕСЬ и НА FTP. Локально — чтобы не забить диск, удалённо — чтобы
 # 25 ГБ не кончились молча.
+#
+# ШАБЛОН ВКЛЮЧАЕТ ОТМЕТКУ ВРЕМЕНИ. Раньше здесь стоял `${pattern}-*`: короткое имя
+# `wg` совпадало с `wg-configs-20261209T…`, и ротация одного набора удаляла архивы
+# ДРУГОГО. Проверено: `wg` и `wg-configs` — разные наборы, и оба существуют.
+#
+# Полное имя архива — `${NAME}-${STAMP}.tar.gz.enc`, где STAMP это
+# `date -u '+%Y%m%dT%H%M%SZ'`: 8 цифр, `T`, 6 цифр, `Z`. Поэтому шаблон требует
+# ровно эту форму, и `wg-` перестаёт совпадать с `wg-configs-`.
+#
+# THE PATTERN INCLUDES THE TIMESTAMP. It used to be `${pattern}-*`, so a short name
+# like `wg` matched `wg-configs-20261209T…` and rotating one preset deleted another
+# preset's archives. The full name is `${NAME}-${STAMP}.tar.gz.enc` with STAMP from
+# `date -u '+%Y%m%dT%H%M%SZ'`, so requiring that exact shape makes `wg-` stop
+# matching `wg-configs-`.
+#
+# Глоб для `ls` (POSIX, без расширений) и ERE для `grep` заданы рядом, чтобы они не
+# разошлись: оба должны описывать одну и ту же форму имени.
+STAMP_GLOB='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z'
+STAMP_ERE='[0-9]{8}T[0-9]{6}Z'
+
 prune_local() {
   local pattern="$1" keep="$2"
   # shellcheck disable=SC2012
-  ls -1t "$STAGE"/${pattern}-*.tar.gz.enc 2>/dev/null | tail -n "+$((keep + 1))" |
+  ls -1t "$STAGE"/"${pattern}-${STAMP_GLOB}.tar.gz.enc" 2>/dev/null |
+    tail -n "+$((keep + 1))" |
     while read -r old; do rm -f "$old"; warn "удалён локально: $(basename "$old")"; done
 }
 
@@ -355,7 +468,7 @@ prune_remote() {
 
   curl --silent --user "$FTP_USER:$FTP_PASS" \
        "ftp://$FTP_HOST:$FTP_PORT$remote_dir/" 2>/dev/null |
-    awk '{print $NF}' | grep -E "^${pattern}-.*\.tar\.gz\.enc$" |
+    awk '{print $NF}' | grep -E "^${pattern}-${STAMP_ERE}\.tar\.gz\.enc$" |
     sort -r | tail -n "+$((keep + 1))" |
     while read -r old; do
       # Статус проверяется. Раньше curl был с `>/dev/null 2>&1` без проверки, и
@@ -469,9 +582,20 @@ for p in "${PATHS[@]}"; do
 done
 [ "${#EXISTING[@]}" -gt 0 ] || die "ни одного существующего пути"
 
+# Проверки гигиены ДО архивирования: они только предупреждают и никогда не
+# останавливают бэкап. Хост без копии хуже, чем хост с предупреждением.
+check_secret_hygiene "${EXISTING[@]}"
+check_env_permissions "${EXISTING[@]}"
+
 say "Архивирую: ${EXISTING[*]}"
+# umask 077: the intermediate .tar.gz holds the PLAINTEXT of every key and .env it
+# collected. Default 022 would leave it world-readable for the seconds between tar
+# and encrypt — long enough for another local user, or a backup agent, to copy it.
+# Only the encrypted file is meant to be readable at all, and even that is 600.
+umask 077
 tar -czf "$ARCHIVE" "${EXISTING[@]}" 2>/dev/null \
   || die "tar не смог собрать архив (проверьте права на пути)"
+chmod 600 "$ARCHIVE" 2>/dev/null
 
 say "Шифрую открытым ключом: $PUBKEY"
 encrypt_file "$ARCHIVE" "$ENC" || die "шифрование не удалось"

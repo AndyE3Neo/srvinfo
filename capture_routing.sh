@@ -94,6 +94,19 @@ redact() {
       sub(/:.*/, ": [REDACTED]"); print; next
     }
 
+    # AmneziaWG: параметры обфускации. ЭТО НЕ КЛЮЧИ, поэтому правила выше их не
+    # ловят, но набор jc/jmin/jmax/s1-s4/h1-h4 и поддельные пакеты i1-i5 — это
+    # ОТПЕЧАТОК туннеля: DPI, зная эти значения, распознаёт соединение, и
+    # обфускация перестаёт работать. Утечка хуже, чем утечка открытого ключа.
+    #
+    # AmneziaWG obfuscation parameters. NOT keys, so the rules above miss them, but
+    # the set (jc/jmin/jmax/s1-s4/h1-h4 and the i1-i5 fake packets) IS the tunnel
+    # fingerprint: a DPI system holding these can recognise the connection and the
+    # obfuscation stops working. This rule is the same one collect.sh carries.
+    /^[[:space:]]*(jc|jmin|jmax|junk|s1|s2|s3|s4|h1|h2|h3|h4|i1|i2|i3|i4|i5)[[:space:]]*[:=]/ {
+      sub(/[:=].*/, "= [REDACTED-AWG-PARAM]"); print; next
+    }
+
     {
       line = $0
 

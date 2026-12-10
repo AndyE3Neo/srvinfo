@@ -339,6 +339,149 @@ orphan_parsers = sorted(name for name in parse_audit.PARSERS
 check_true(f"no parser is defined for a section nothing emits: {orphan_parsers}",
            not orphan_parsers)
 
+# ---------------------------------------------------------------- compose secrets
+# `compose_secret_hygiene` exists to prove whether a compose file stores a secret as
+# a literal or as a ${VAR} reference. The whole value of the section rests on ONE
+# property: it must never print a literal value. These checks pin that property.
+check_true("the collector emits compose_secret_hygiene",
+           re.search(r"^\s*section\s+compose_secret_hygiene\s*$", SCRIPT, re.M) is not None)
+
+hygiene = SCRIPT[SCRIPT.index("section compose_secret_hygiene"):
+                 SCRIPT.index("end_section compose_secret_hygiene")] \
+    if "section compose_secret_hygiene" in SCRIPT and \
+       "end_section compose_secret_hygiene" in SCRIPT else ""
+check_true("the compose section is non-empty", len(hygiene) > 500)
+
+# It must NEVER read .env values. Only the key names, via `env_keys=`.
+check_true("the compose section reads .env key NAMES, not values",
+           "env_keys=" in hygiene and ".env" in hygiene)
+check_true("the compose section never cats a .env file",
+           not re.search(r"\bcat\b[^\n]*\.env", hygiene))
+
+# `docker compose config` resolves every variable and prints the composed result —
+# i.e. all secrets in cleartext. Using it would defeat the entire section.
+check_true("the compose section does NOT use `docker compose config`",
+           "compose config" not in hygiene)
+check_true("the compose section does NOT use `docker-compose config`",
+           "docker-compose config" not in hygiene)
+
+# A literal value must be described, never echoed. The only place a value is printed
+# is a variable reference, and only after being cut down to the NAME.
+#
+# The verdict is assigned to a variable and then interpolated (`verdict=%s`), so
+# searching for the literal text "verdict=LITERAL" in the script finds only the
+# comment. The check therefore follows the mechanism: a constant named LITERAL must
+# exist, and the print must interpolate a variable rather than a captured value.
+check_true("a LITERAL verdict constant exists",
+           re.search(r'verdict="LITERAL"', hygiene) is not None)
+check_true("the verdict is printed by interpolation, not by echoing the value",
+           "verdict=%s" in hygiene)
+check_true("a literal is reported by length, not by value",
+           re.search(r"len=%s|len=\$|wc -c", hygiene) is not None)
+
+# `${VAR:-fallback}` holds a real secret in its FALLBACK. Printing the expression
+# verbatim copies it into the audit. The name must be cut at the first delimiter.
+# This regression is real: it was found by simulating the pipeline, and an earlier
+# version of this section printed the whole `${DB_PASS:-hunter2}`.
+check_true("a ${VAR:-fallback} reference is reduced to the bare variable name",
+           re.search(r"s/\^\\\$\\\{\(\[A-Za-z_\]", hygiene) is not None
+           or "refname=" in hygiene)
+check_true("the fallback cut does not print the raw reference",
+           "ref=%s\\n' \"$skey\" \"$sval\"" not in hygiene)
+
+# The redactor must independently refuse to let a fallback through, so the property
+# survives a future edit to the section.
+check_true("the redactor masks a surviving ${VAR:-fallback}",
+           "REDACTED-FALLBACK" in SCRIPT)
+check_true("the redactor masks secret_key lines",
+           re.search(r"/\^secret_key=/", SCRIPT) is not None)
+check_true("the redactor masks env_keys values",
+           re.search(r"/\^\[\[:space:\]\]\*env_keys=/", SCRIPT) is not None)
+
+# ---------------------------------------------------------------- redactor CASES
+# The awk program cannot be executed here: `bash` on PATH is the WSL stub and MSYS2
+# gawk dies at startup under the antivirus. Instead the RULES ARE PORTED to Python
+# and the cases below are asserted against the port. Any change to the awk must be
+# mirrored here, which is a deliberate cost: the alternative is shipping a redactor
+# that nothing has ever executed.
+#
+# Two REAL bugs came out of doing this:
+#   * `secret_key=REAL<TAB>hunter2` passed every `ref=`-based rule untouched;
+#   * the first `env_keys` rule destroyed the key NAMES it exists to report.
+_FALLBACK_RE = re.compile(r"ref=\$\{[A-Za-z_][A-Za-z0-9_]*[:#%?/=-][^}]*\}")
+_REF_MASK_RE = re.compile(r"ref=\S*")
+_SANCTIONED_RE = [
+    re.compile(r"^secret_key=\S+\s+ref=\$[A-Za-z_][A-Za-z0-9_]*\s*$"),
+    re.compile(r"^secret_key=\S+\s+ref=\$\{[A-Za-z_][A-Za-z0-9_]*\}\s*$"),
+    re.compile(r"^secret_key=\S+\s+ref=nested-or-empty\s*$"),
+    re.compile(r"^secret_key=\S+\s+ref=\[REDACTED[^\]]*\]\s*$"),
+    re.compile(r"^secret_key=\S+\s+ref=none\s+verdict=[A-Za-z][A-Za-z-]*\s+len=\d+\s*$"),
+]
+
+
+def _redact_marker_line(line):
+    """Port of the two redactor rules guarding compose markers."""
+    if line.startswith("secret_key="):
+        out = line
+        if "ref=$" not in out and not re.search(r"ref=(none|nested-or-empty)", out):
+            out = _REF_MASK_RE.sub("ref=[REDACTED]", out, count=1)
+        out = _FALLBACK_RE.sub("ref=[REDACTED-FALLBACK]", out, count=1)
+        if any(p.match(out) for p in _SANCTIONED_RE):
+            return out
+        tail = out[len("secret_key="):]
+        name = tail.split()[0] if tail.split() else "?"
+        return f"secret_key={name} [REDACTED-UNRECOGNISED-FORM]"
+    if re.match(r"^\s*env_keys=", line):
+        body = re.sub(r"^\s*env_keys=", "", line)
+        return "env_keys=" + ",".join(p.split("=", 1)[0] for p in body.split(","))
+    return None
+
+
+REDACTOR_CASES = [
+    # sanctioned shapes must survive byte for byte
+    ("secret_key=DB_PASS\tref=${DB_PASS}", None, "ref=${DB_PASS}"),
+    ("secret_key=API_KEY\tref=$API_KEY", None, "ref=$API_KEY"),
+    ("secret_key=API_KEY\tref=none verdict=LITERAL len=9", None, "verdict=LITERAL"),
+    ("secret_key=API_KEY\tref=none verdict=literal-placeholder len=9", None,
+     "literal-placeholder"),
+    ("secret_key=K\tref=nested-or-empty", None, "nested-or-empty"),
+    # a fallback carries a real secret and must be cut
+    ("secret_key=DB_PASS\tref=${DB_PASS:-hunter2}", "hunter2", "REDACTED-FALLBACK"),
+    ("secret_key=A\tref=${P:=s3cret}", "s3cret", "REDACTED-FALLBACK"),
+    ("secret_key=B\tref=${P:?s3cret}", "s3cret", "REDACTED-FALLBACK"),
+    ("secret_key=C\tref=${P%s3cret}", "s3cret", "REDACTED-FALLBACK"),
+    # THE LEAK THIS FOUND: a bare value, with no `ref=` to key off.
+    ("secret_key=REAL\thunter2", "hunter2", "UNRECOGNISED"),
+    ("secret_key=REAL hunter2", "hunter2", "UNRECOGNISED"),
+    # env_keys keeps NAMES, drops only values
+    ("env_keys=DB_PASS=hunter2,TOKEN=abc123", "hunter2", "DB_PASS"),
+    ("env_keys=DB_PASS=hunter2,TOKEN=abc123", "abc123", "TOKEN"),
+    ("env_keys=PLAIN,OTHER", None, "PLAIN,OTHER"),
+]
+for _line, _forbidden, _required in REDACTOR_CASES:
+    _out = _redact_marker_line(_line)
+    _ok = _out is not None \
+        and not (_forbidden and _forbidden in _out) \
+        and (_required is None or _required in _out)
+    check_true(f"redactor: {_line!r} -> {_out!r}", _ok)
+
+
+# Cross-check the parser actually consumes what the collector writes: a marker the
+# collector emits but the parser does not read is a silently empty report.
+if hygiene:
+    sys.path.insert(0, TOOLS)
+    import parse_audit as _pa  # noqa: E402
+    _parsed = _pa.parse_compose_secret_hygiene([
+        "--- file /root/docker-compose.yml",
+        "env_file=/root/.env present=yes",
+        "secret_key=POSTGRES_PASSWORD\tref=${POSTGRES_PASSWORD}",
+        "secret_key=TOKEN\tref=none verdict=LITERAL len=32",
+    ])
+    check("the parser reads the file marker", _parsed["file_count"], 1)
+    check("the parser counts a variable reference", _parsed["secrets_variable"], 1)
+    check("the parser counts a literal", _parsed["secrets_literal"], 1)
+    check("the parser calls the file insecure", _parsed["secure"], False)
+
 if FAILURES:
     print(f"FAILED ({len(FAILURES)} of {CHECKS} checks)")
     for failure in FAILURES:

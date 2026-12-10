@@ -161,8 +161,15 @@ def check_unique_ids(inv: Inventory, report: Report) -> None:
 
 
 def check_servers(inv: Inventory, report: Report) -> None:
+    # `web`, `media`, `proxy` and `gateway` are missing here but PRESENT in
+    # mermaid._role_label, which renders them as "веб", "медиа", "прокси" and
+    # "шлюз". The inventory was therefore warned about roles the diagrams fully
+    # support — the warning said "unrecognised" about something the toolkit
+    # recognised. The two lists must agree; this one is the authority.
+    #
+    # The four were added to match mermaid._role_label, which already handles them.
     valid_roles = {"edge", "app", "db", "monitoring", "backup", "dns", "mail", "vpn",
-                   "ci", "storage"}
+                   "ci", "storage", "web", "media", "proxy", "gateway"}
     for server in inv.servers:
         server_id = server.get("id", "?")
         for field in ("name", "provider", "status", "role", "environment", "criticality"):
@@ -1027,20 +1034,73 @@ def check_audit_drift(inv: Inventory, audits: dict, report: Report) -> None:
                            f"declares {declared}", entity=host, file="audit-raw/parsed")
 
         # --- WireGuard peers the inventory does not account for
-        peers = (facts.get("wireguard") or {}).get("peers") or []
+        #
+        # ТРИ ИСТОЧНИКА ПИРОВ, А НЕ ОДИН. Раньше проверялся только
+        # `facts.wireguard` — пиры на ХОСТЕ. Две другие группы оставались вне
+        # проверки: AmneziaWG (`awg show`, отдельный бинарник, `wg show` его не
+        # видит) и пиры ВНУТРИ контейнеров (панели Phobos и WGDashboard держат
+        # туннель у себя). То есть пир мог быть задокументирован нигде, а
+        # валидатор молчал.
+        #
+        # THREE PEER SOURCES, NOT ONE. Only `facts.wireguard` (peers on the HOST)
+        # was checked. AmneziaWG (`awg show` — a separate binary that `wg show`
+        # cannot see) and peers INSIDE containers (the Phobos and WGDashboard panels
+        # run their tunnel there) were never checked, so an undocumented peer could
+        # sit in the audit with the validator silent about it.
         documented_allowed = set()
         for network in inv.networks:
             if network.get("purpose") in ("wireguard", "management"):
                 for member in network.get("members") or []:
                     if member.get("ip"):
                         documented_allowed.add(str(member["ip"]).split("/")[0])
-        for peer in peers:
+
+        # (source-name, peer, extra context for the message)
+        peer_sources = []
+        for peer in (facts.get("wireguard") or {}).get("peers") or []:
+            peer_sources.append(("WireGuard", peer, ""))
+        # `awg_status` is parsed by `parse_wireguard`, which returns a DICT of
+        # `{"interfaces": [...], "peers": [...]}` — NOT a list of interface dicts.
+        #
+        # Iterating that dict yields its STRING KEYS ("interfaces", "peers"), so the
+        # `isinstance(iface, dict)` guard below skipped every one of them and the
+        # AmneziaWG branch never reported anything. It was dead code that looked
+        # correct: on the real fleet two hosts each carry three awg peers
+        # and none was ever checked.
+        #
+        # The peers are therefore read from the dict directly. The interface name is
+        # included only when there is exactly ONE interface, because `awg show all`
+        # lists several peers under several interfaces and the flat `peers` list does
+        # not say which belongs to which; naming a single interface in that case
+        # would attribute a peer to the wrong tunnel.
+        awg = (audit.get("parsed") or {}).get("awg_status") or {}
+        if isinstance(awg, dict):
+            awg_interfaces = [i for i in (awg.get("interfaces") or [])
+                              if isinstance(i, dict)]
+            if len(awg_interfaces) == 1:
+                awg_where = f" on {awg_interfaces[0].get('name') or 'awg'}"
+            else:
+                awg_where = ""
+            for peer in awg.get("peers") or []:
+                if isinstance(peer, dict):
+                    peer_sources.append(("AmneziaWG", peer, awg_where))
+        # `wireguard_containers` is a LIST of containers, each with its own
+        # `peers`, not a single dict — the shape produced by
+        # parse_wireguard_in_containers.
+        for container in facts.get("wireguard_containers") or []:
+            if not isinstance(container, dict):
+                continue
+            label = container.get("container") or "?"
+            for peer in container.get("peers") or []:
+                peer_sources.append(("WireGuard in container " + str(label),
+                                     peer, ""))
+
+        for source, peer, where in peer_sources:
             for allowed in peer.get("allowed_ips") or []:
                 base = str(allowed).split("/")[0]
                 if base and base not in documented_allowed:
                     report.info("audit.wg.undocumented",
-                                f"{host}: WireGuard peer with allowed IP {allowed} is not "
-                                f"listed in any network's members",
+                                f"{host}: {source} peer{where} with allowed IP {allowed} "
+                                f"is not listed in any network's members",
                                 entity=host, file="audit-raw/parsed")
 
         # --- hygiene from the audit itself

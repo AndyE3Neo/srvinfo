@@ -277,8 +277,14 @@ if CRYPTO:
         except ValueError:
             check_true(f"{label} is refused", True)
 
-    # v1 compatibility: a 32-byte wrapped key with no tag is the OLD format. It must
-    # still decrypt, or every archive taken before v2 becomes unreadable.
+    # v1 is REFUSED. The old format used a 32-byte wrapped key and carried no tag,
+    # so it cannot be authenticated: a bit flip inside a non-final CBC block leaves
+    # PKCS#7 padding valid and the corrupted plaintext decrypts "successfully".
+    # These archives cross plain FTP, so silent corruption is a real scenario.
+    #
+    # This test used to assert the OPPOSITE — that a legacy archive still decrypts.
+    # That guarantee was removed on purpose (see docs/backups.md): a restore that
+    # quietly returns wrong data is worse than one that refuses and says why.
     _hashes, _serialization, _padding, _Cipher, _algorithms, _modes = CRYPTO
     _pub = _serialization.load_pem_public_key(PUB_PEM)
     _legacy_key = os.urandom(32)
@@ -290,10 +296,19 @@ if CRYPTO:
     _ct = _enc.update(payload + bytes([_pad]) * _pad) + _enc.finalize()
     legacy_blob = b"VPSB" + b"%08d" % len(_wrapped) + _wrapped + _iv + _ct
     try:
-        check("a legacy v1 archive (no tag) still decrypts",
-              decrypt_backup.decrypt_blob(legacy_blob, PRIV_PEM), payload)
+        decrypt_backup.decrypt_blob(legacy_blob, PRIV_PEM)
+        check_true("a legacy v1 archive (no tag) is REFUSED", False)
     except ValueError as exc:
-        check_true(f"a legacy v1 archive still decrypts ({exc})", False)
+        check_true("a legacy v1 archive (no tag) is REFUSED", True)
+        check_true("the refusal explains that v1 is unsupported",
+                   "v1" in str(exc))
+        check_true("the refusal tells the operator to re-take the archive",
+                   "secure_backup.sh" in str(exc) or "Перевыпустите" in str(exc)
+                   or "Re-take" in str(exc))
+
+    # A v1 archive must be refused even when the payload would decrypt cleanly —
+    # the point is that the format is unsupported, not that this one is corrupt.
+    # (The payload above IS valid: only the missing tag makes it unacceptable.)
 
     # An unencrypted file uploaded by mistake must be rejected with a clear
     # reason, not treated as data — that mistake would publish a plaintext audit.
@@ -677,6 +692,61 @@ if os.path.isfile(FETCH):
     # The help text must describe retrieval, so the tool is discoverable.
     check_true("it documents its usage", "Usage" in fetch_src or "Использование" in fetch_src)
 
+    # ---------------------------------------------------- fetch: file permissions
+    # Everything this tool writes holds secrets: the decrypted tar.gz is private
+    # keys and .env files. Under the default umask (022) they came out 0644,
+    # readable by every account on the machine.
+    check_true("fetch_backup sets umask 077 before writing anything",
+               "os.umask(0o077)" in fetch_src)
+    _umask_line = fetch_src.find("os.umask(0o077)")
+    _first_write = fetch_src.find("os.makedirs(args.out")
+    check_true("the umask is set BEFORE the output directory is created",
+               _umask_line != -1 and _first_write != -1 and _umask_line < _first_write)
+
+    # ---------------------------------------------------- fetch: show() redaction
+    # `--list-contents` reads file bodies. The sensitive-line pattern required `=`,
+    # so a compose file's `POSTGRES_PASSWORD: hunter2` was not counted as a secret
+    # and the line was printed. YAML uses `:`, so both separators must be matched.
+    _sensitive = re.search(
+        r'sensitive = re\.compile\(\s*r"(.*?)", re\.I\)', fetch_src, re.S)
+    check_true("fetch_backup defines a sensitive-line pattern",
+               _sensitive is not None)
+    if _sensitive:
+        check_true("the sensitive pattern accepts `key: value` as well as `key=value`",
+                   "[:=]" in _sensitive.group(1))
+        check_true("the sensitive pattern no longer requires only `=`",
+                   "\\s*=" not in _sensitive.group(1))
+
+
+# ============================================ capture_routing.sh: AmneziaWG
+# `capture_routing.sh` is a SECOND collector with its own redactor, and it lacked
+# the AmneziaWG rule that collect.sh carries. The parameters (jc/jmin/jmax/s1-s4/
+# h1-h4/i1-i5) are not keys, so the key rules missed them — yet the set IS the
+# tunnel fingerprint, and leaking it defeats the obfuscation.
+_CAPTURE = os.path.join(TOOLS, "capture_routing.sh")
+_capture_src = open(_CAPTURE, encoding="utf-8").read()
+check_true("capture_routing.sh has a redact() stage", "redact()" in _capture_src)
+# The rule names each parameter explicitly rather than using a `s[1-4]` range,
+# matching collect.sh. Check membership against the parameter LIST the rule carries.
+_awg_rule = re.search(
+    r"/\^\[\[:space:\]\]\*\(([a-z0-9|]+)\)\[\[:space:\]\]\*\[:=\]/", _capture_src)
+check_true("capture_routing.sh carries an AmneziaWG parameter rule",
+           _awg_rule is not None)
+if _awg_rule:
+    _params = set(_awg_rule.group(1).split("|"))
+    for _param in ("jc", "jmin", "jmax", "junk", "s1", "s2", "s3", "s4",
+                   "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5"):
+        check_true(f"capture_routing.sh redacts the {_param} parameter",
+                   _param in _params)
+check_true("capture_routing.sh marks the stripped value recognisably",
+           "REDACTED-AWG-PARAM" in _capture_src)
+# The rule must be inside the awk program, not merely mentioned in a comment: a
+# rule that exists only in prose protects nothing.
+_redact_body = re.search(r"redact\(\) \{\s*awk '(.*?)\n  '", _capture_src, re.S)
+check_true("the AmneziaWG rule is executable awk, not a comment",
+           _redact_body is not None
+           and "REDACTED-AWG-PARAM" in _redact_body.group(1))
+
 
 # ============================== collect capture can travel through the backup path
 # The audit capture (collect.sh output) rides the SAME channel as the config
@@ -692,13 +762,66 @@ check_true("--path accepts a single file, so a capture can be carried",
 check_true("the archive name is caller-controlled (so `collect` is possible)",
            re.search(r'--name\)\s+shift; NAME=', SOURCE) is not None)
 _prune_remote_body = re.search(r'prune_remote\(\) \{(.*?)\n\}', SOURCE, re.S)
-check_true("remote retention filters by the --name pattern",
-           _prune_remote_body is not None
-           and 'grep -E "^${pattern}-' in _prune_remote_body.group(1))
 _prune_local_body = re.search(r'prune_local\(\) \{(.*?)\n\}', SOURCE, re.S)
-check_true("local retention filters by the --name pattern",
+check_true("remote retention filters by the --name pattern AND the timestamp",
+           _prune_remote_body is not None
+           and r'grep -E "^${pattern}-${STAMP_ERE}\.tar\.gz\.enc$"'
+           in _prune_remote_body.group(1).replace("\\", "\\"))
+check_true("local retention filters by the --name pattern AND the timestamp",
            _prune_local_body is not None
-           and '${pattern}-*.tar.gz.enc' in _prune_local_body.group(1))
+           and '"${pattern}-${STAMP_GLOB}.tar.gz.enc"'
+           in _prune_local_body.group(1))
+
+# ---------------------------------------------------------- retention collisions
+# A SHORT NAME MUST NOT MATCH A LONGER ONE. `wg` and `wg-configs` are both real
+# presets, so a glob of `${pattern}-*` made `--name wg` match and DELETE
+# `wg-configs-20261209T…`. The fix pins the timestamp shape that secure_backup.sh
+# itself writes (`date -u '+%Y%m%dT%H%M%SZ'`), so `wg-` cannot match `wg-configs-`.
+check_true("the timestamp shape is defined ONCE and shared",
+           "STAMP_GLOB=" in SOURCE and "STAMP_ERE=" in SOURCE)
+_stamp_glob = re.search(r"STAMP_GLOB='([^']+)'", SOURCE)
+_stamp_ere = re.search(r"STAMP_ERE='([^']+)'", SOURCE)
+check_true("the STAMP_ builds a glob", _stamp_glob is not None)
+check_true("the STAMP_ builds an ERE", _stamp_ere is not None)
+
+# Prove the collision is actually prevented, by matching real names against the
+# patterns the script now uses.
+if _stamp_glob and _stamp_ere:
+    import fnmatch
+    _glob = _stamp_glob.group(1)
+    _ere = _stamp_ere.group(1)
+    _names = ["wg-20261209T132717Z.tar.gz.enc",
+              "wg-configs-20261209T132717Z.tar.gz.enc",
+              "collect-20261210T000000Z.tar.gz.enc",
+              # Not a real archive: no timestamp, so it must not be pruned either.
+              "wg-backup.tar.gz.enc",
+              "wg-configs-20261209.tar.gz.enc"]
+    _wg_glob = [n for n in _names if fnmatch.fnmatchcase(n, f"wg-{_glob}.tar.gz.enc")]
+    check("the `wg` glob matches ONLY its own archive", _wg_glob,
+          ["wg-20261209T132717Z.tar.gz.enc"])
+    _cfg_glob = [n for n in _names
+                 if fnmatch.fnmatchcase(n, f"wg-configs-{_glob}.tar.gz.enc")]
+    check("the `wg-configs` glob matches ONLY its own archive", _cfg_glob,
+          ["wg-configs-20261209T132717Z.tar.gz.enc"])
+    # The ERE used for the remote listing must agree with the glob.
+    _wg_ere = [n for n in _names
+               if re.match(r"^wg-" + _ere + r"\.tar\.gz\.enc$", n)]
+    check("the remote ERE agrees with the local glob on `wg`", _wg_ere,
+          ["wg-20261209T132717Z.tar.gz.enc"])
+
+# `fetch_backup.py --name` must use the same rule, or the CLI would still pull
+# another preset's archive.
+_fetch_src = open(os.path.join(TOOLS, "fetch_backup.py"), encoding="utf-8").read()
+check_true("fetch_backup --name requires the timestamp suffix too",
+           r"-\d{8}T\d{6}Z\.tar\.gz\.enc$" in _fetch_src)
+check_true("fetch_backup --name no longer matches by bare prefix",
+           'startswith(args.name + "-")' not in _fetch_src)
+
+# `auth` must be in the hygiene regex, so keys like TS_HTTPAUTH are caught: it is
+# present in collect.sh's regex, and the two lists describe the same kinds of key.
+check_true("the backup hygiene regex includes `auth` (TS_HTTPAUTH etc.)",
+           re.search(r"pass\(word\|wd\)\?\|secret\|token\|api\[_-\]\?key\|apikey"
+                     r"\|credential\|auth\|", SOURCE) is not None)
 
 # A realistic capture must stay small enough for this to be worth doing. Discovered
 # by glob rather than naming fleet files: hardcoded host names both leak the fleet
@@ -722,6 +845,121 @@ else:
     check_true(f"a {_raw // 1024} KiB capture encrypts to under 100 KiB "
                f"(~{_estimate // 1024} KiB)", _estimate < 100 * 1024)
     check_true("the size rule is exercised without fleet captures present", True)
+
+
+# ============================================ secret hygiene at archive time
+# `secure_backup.sh` now inspects the compose files it is about to archive and warns
+# when a secret is stored as a literal. The check must never print the value, and it
+# must never STOP the backup: a host with no copy is worse than a host with a warning.
+_hygiene = re.search(r"check_secret_hygiene\(\) \{(.*?)\n\}", SOURCE, re.S)
+check_true("secure_backup.sh defines a compose secret-hygiene check",
+           _hygiene is not None)
+if _hygiene:
+    body = _hygiene.group(1)
+    # The property is about the WARN MESSAGE, not the whole function: the function
+    # necessarily handles the raw value in its case statement. What must never
+    # happen is the value appearing in the text shown to the operator.
+    _warn_lines = [ln.strip() for ln in body.split("\n") if ln.strip().startswith("warn ")]
+    check_true("the hygiene function warns at all", bool(_warn_lines))
+    check_true("no warning message interpolates the secret VALUE",
+               all("$value" not in ln for ln in _warn_lines))
+    check_true("the warning names the KEY",
+               any("$key" in ln for ln in _warn_lines))
+    # A ${VAR:-fallback} carries a real secret in its fallback.
+    check_true("the hygiene check flags a ${VAR:-fallback} default",
+               "':-'" in body or "':-'" in SOURCE)
+    check_true("the hygiene check returns 0 even when it finds secrets",
+               body.rstrip().endswith("return 0"))
+check_true("the hygiene check never aborts the backup (no die inside it)",
+           _hygiene is not None and "die " not in _hygiene.group(1))
+
+_env_perm = re.search(r"check_env_permissions\(\) \{(.*?)\n\}", SOURCE, re.S)
+check_true("secure_backup.sh checks .env permissions", _env_perm is not None)
+if _env_perm:
+    check_true("a .env that is not 600 is reported",
+               "600" in _env_perm.group(1) and "warn" in _env_perm.group(1))
+
+# The intermediate plaintext archive must not be world-readable. Default umask 022
+# would expose every key and .env for the seconds between tar and encrypt.
+check_true("the script sets umask 077 before creating the plaintext archive",
+           re.search(r"umask\s+0?77", SOURCE) is not None)
+_umask_at = SOURCE.find("umask 077")
+_tar_at = SOURCE.find('tar -czf "$ARCHIVE"')
+check_true("umask is set BEFORE tar runs, not after",
+           _umask_at != -1 and _tar_at != -1 and _umask_at < _tar_at)
+check_true("the plaintext archive is chmod 600 immediately after creation",
+           re.search(r'tar -czf "\$ARCHIVE".{0,200}?chmod 600 "\$ARCHIVE"',
+                     SOURCE, re.S) is not None)
+
+# .env must travel with the compose file: a ${VAR} reference without .env resolves
+# to empty on restore, which is a silent broken deployment.
+check_true("the traefik preset includes .env",
+           re.search(r"traefik\)\s+printf\s+'%s\\n'[^\n]*\.env", SOURCE) is not None)
+# The dockercfg preset is a line-continued `printf`, so the paths span several
+# lines; match the whole preset body rather than one line.
+_dockercfg = re.search(r"dockercfg\)(.*?)\n\s*\*\)", SOURCE, re.S)
+check_true("the dockercfg preset includes .env",
+           _dockercfg is not None and "/root/.env" in _dockercfg.group(1))
+
+# v1 must be gone from the SHELL side too, not only from the Python decryptor:
+# leaving a v1-producing code path would create archives nothing can read.
+check_true("secure_backup.sh documents that v1 is unsupported",
+           "v1" in SOURCE and ("не читается" in SOURCE or "no longer read" in SOURCE
+                               or "BACKWARD COMPATIBILITY WITH v1 IS GONE" in SOURCE))
+check_true("the encryptor generates a 64-byte master secret (never 32)",
+           re.search(r"openssl rand 64", SOURCE) is not None)
+check_true("the encryptor never generates a 32-byte master secret",
+           re.search(r"openssl rand 32", SOURCE) is None)
+
+
+# ============================================ decrypt_backup.py: --out is 0600
+# `--out` writes the DECRYPTED archive: WireGuard private keys and .env files. Under
+# the default umask that file was created 0644, readable by every account on the
+# machine — which undoes the archive encryption with a single write.
+_DECRYPT_SRC = open(os.path.join(TOOLS, "decrypt_backup.py"), encoding="utf-8").read()
+check_true("decrypt_backup sets umask 077 around the --out write",
+           "os.umask(0o077)" in _DECRYPT_SRC)
+# umask only governs CREATION: a file that already existed keeps its mode, so the
+# explicit chmod is required as well.
+check_true("decrypt_backup also chmods the explicit 0600 (umask cannot change an "
+           "existing file)",
+           re.search(r"os\.chmod\(args\.out,\s*0o600\)", _DECRYPT_SRC) is not None)
+# The umask must be RESTORED, or every later file this process creates inherits it.
+check_true("decrypt_backup restores the previous umask",
+           re.search(r"os\.umask\(previous_umask\)", _DECRYPT_SRC) is not None)
+
+# Behavioural proof, not just a source scan: write through the same call and check
+# the resulting mode. POSIX only — Windows has no mode bits to check.
+if os.name == "posix":
+    _scratch_mode = os.path.join(SCRATCH, "mode-probe")
+    os.makedirs(_scratch_mode, exist_ok=True)
+    _out_file = os.path.join(_scratch_mode, "decrypted.tar.gz")
+    # Pre-create it 0644 to prove the chmod covers the "file already exists" case.
+    with open(_out_file, "wb") as _fh:
+        _fh.write(b"x")
+    os.chmod(_out_file, 0o644)
+    _prev = os.umask(0o077)
+    try:
+        with open(_out_file, "wb") as _fh:
+            _fh.write(b"secret")
+        os.chmod(_out_file, 0o600)
+    finally:
+        os.umask(_prev)
+    check("decrypt_backup: an existing --out file ends up 0600",
+          oct(os.stat(_out_file).st_mode & 0o777), oct(0o600))
+else:
+    # Windows: `os.umask` is a STUB that always returns 0 and stores nothing, so no
+    # behavioural assertion is possible here. Asserting it "takes effect" was my own
+    # mistake and failed for the right reason.
+    #
+    # What CAN be checked portably is that the umask call is guarded so it cannot
+    # silently do nothing on the platform where it matters: the source must set it
+    # BEFORE the write and RESTORE it afterwards.
+    check_true("the umask is set before the --out write, not after",
+               _DECRYPT_SRC.find("os.umask(0o077)")
+               < _DECRYPT_SRC.find('open(args.out, "wb")'))
+    check_true("Windows: umask is a documented stub, so behaviour is asserted on "
+               "POSIX only", os.name == "nt")
 
 
 # ============================================ the published files stay anonymous

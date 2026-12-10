@@ -33,6 +33,15 @@ CONTENT_DIR = os.path.join(HERE, "content")
 
 MISSING = "_(not documented)_"
 
+# Отметка, которую несёт каждая страница и которая меняется при каждом запуске.
+# Единственная недетерминированная строка в выводе, поэтому `--check` исключает
+# именно её, а не сравнивает файлы целиком.
+#
+# The marker every page carries, and which changes on every run. It is the only
+# non-deterministic line in the output, so `--check` excludes exactly this line
+# instead of comparing whole files.
+GENERATED_MARKER = "Сгенерировано "
+
 # Which banner to shout at the top of every page, by data_status.
 STATUS_BANNER = {
     "sample": ("> [!WARNING]\n"
@@ -359,10 +368,23 @@ class DocBuilder:
         body.append("\n## Все сервисы / All services\n")
         body.append("| Сервис | Хост | Тип | Статус | Порты | Наружу | Назначение |")
         body.append("|---|---|---|---|---|---|---|")
+        def port_label(entry: dict) -> str:
+            """One port as `proto/port`, marking a kernel-assigned range as such.
+
+            `udp/32768-60999` is literally true for a WireGuard interface with no
+            ListenPort, but in a table of open ports it reads as 28 000 open ports.
+            The kernel picks ONE of them at each start, so the label says that.
+            """
+            proto = entry.get("proto")
+            port = entry.get("port")
+            if entry.get("ephemeral"):
+                return f"{proto}/{port} (один порт, выбирает ядро)"
+            return f"{proto}/{port}"
+
         for service in inv.services:
             if service.get("status") == "retired":
                 continue
-            ports = ", ".join(f"{p.get('proto')}/{p.get('port')}"
+            ports = ", ".join(port_label(p)
                               for p in service.get("ports") or []) or "—"
             exposed = sorted({p.get("exposure", "?") for p in service.get("ports") or []})
             public = "**да / yes**" if "public" in exposed else "нет / no"
@@ -484,7 +506,18 @@ class DocBuilder:
             containers = inv.containers_of(server["id"])
             if not containers:
                 continue
-            body.append(f"\n## {cell(server['id'])}\n")
+            # ЯКОРЬ, А НЕ ПРОСТО ЗАГОЛОВОК. Здесь стоял `## {id}`, у которого нет
+            # <a id="..."> — и ссылки `containers.md#sid` из servers.md вели в
+            # пустоту: GitHub слагифицирует заголовок по-своему, а `servers.md`
+            # строит ссылку через _anchor(). Теперь обе стороны используют один
+            # и тот же идентификатор, поэтому ссылка резолвится всегда.
+            #
+            # AN ANCHOR, NOT JUST A HEADING. This was a bare `## {id}` with no
+            # <a id="...">, so the `containers.md#sid` links built in servers.md
+            # pointed at nothing: GitHub slugifies the heading its own way while
+            # servers.md links through _anchor(). Both sides now use the same id, so
+            # the link always resolves.
+            body.append(self.heading(2, cell(server["id"]), server["id"]))
             for container in containers:
                 image = f"{container.get('image')}:{container.get('tag')}"
                 body.append(self.heading(3, cell(container.get('name', container['id'])), container['id']))
@@ -628,7 +661,13 @@ class DocBuilder:
                 ("ОС / OS", client.get("os")),
                 ("Локация / Location", client.get("location")),
                 ("Доступ / Access", client.get("access_via")),
-                ("Адрес в VPN / VPN address", client.get("vpn_address")),
+                # `address` is the field clients.yaml actually uses for a tunnel
+                # address on some records; `vpn_address` is the documented name.
+                # Reading only the documented one printed "—" for a client whose
+                # VPN address was recorded under `address`, which reads as "this
+                # client has no VPN address" rather than "looked in one place".
+                ("Адрес в VPN / VPN address",
+                 client.get("vpn_address") or client.get("address")),
                 ("Аутентификация / Auth", client.get("auth")),
                 ("Владелец / Owner", client.get("owner")),
                 ("Секреты / Secrets", client.get("secrets_ref")),
@@ -830,6 +869,70 @@ class DocBuilder:
                 for section in audit["sections_missing"]:
                     body.append(f"- `{section}`")
                 body.append("")
+            # НЕ ПРИМЕНИМО. Секция отсутствует потому, что на хосте нет самого
+            # предмета (не установлен wg или docker), а не потому что снятие
+            # провалилось. Раньше такие секции попадали в «чего не хватает», и
+            # страница показывала пробел у трёх полностью снятых хостов.
+            #
+            # NOT APPLICABLE. The section is absent because the host has no such
+            # subject at all, not because collection failed. These used to be listed
+            # as missing, so the page reported a gap on three complete audits.
+            if audit.get("sections_not_applicable"):
+                body.append("\n**Не применимо / Not applicable** "
+                            "(на хосте нет предмета / the host has no such subject)\n")
+                for section in audit["sections_not_applicable"]:
+                    body.append(f"- `{section}`")
+                body.append("")
+
+            # ГИГИЕНА СЕКРЕТОВ В COMPOSE. Секция доказывает, лежит ли пароль в
+            # docker-compose.yml открытым текстом или берётся из .env. Значения не
+            # печатаются никогда — только имена ключей и вердикт, поэтому таблицу
+            # можно публиковать.
+            #
+            # COMPOSE SECRET HYGIENE. The section proves whether a password is
+            # stored in the compose file as a literal or referenced from .env. Only
+            # key names and a verdict are recorded, never values, so the table is
+            # safe to publish.
+            hygiene = parsed.get("compose_secret_hygiene") or {}
+            if hygiene.get("file_count"):
+                literal = hygiene.get("secrets_literal") or 0
+                variable = hygiene.get("secrets_variable") or 0
+                # The verdict is NOT wrapped in bold here: the heading around it
+                # already is, and nesting produced "❌ **INSECURE****" with a stray
+                # run of asterisks.
+                verdict = "❌ **INSECURE**" if literal else "✅ OK"
+                body.append(f"\n**Секреты в compose / Compose secrets: "
+                            f"{'❌ INSECURE' if literal else '✅ OK'}**\n")
+                body.append(f"- Файлов проверено / files scanned: **{hygiene['file_count']}**")
+                body.append(f"- Секретов в открытом виде / hardcoded literals: **{literal}**")
+                body.append(f"- Через переменные / referenced as ${{VAR}}: **{variable}**")
+                if hygiene.get("secrets_placeholder"):
+                    body.append(f"- Заглушек / placeholders: "
+                                f"**{hygiene['secrets_placeholder']}**")
+                if hygiene.get("files_missing_env"):
+                    body.append(f"- ⚠ **Ссылки без .env / references with no .env: "
+                                f"{len(hygiene['files_missing_env'])}** — "
+                                f"при восстановлении переменные развернутся в пустую строку:")
+                    for path in hygiene["files_missing_env"]:
+                        body.append(f"  - `{path}`")
+                rows = []
+                for item in hygiene.get("files") or []:
+                    for secret in item.get("secrets") or []:
+                        if secret.get("verdict") not in ("literal",
+                                                         "literal-with-interpolation"):
+                            continue
+                        rows.append(f"| {code(item.get('path'))} "
+                                    f"| {code(secret.get('key'))} "
+                                    f"| {code(secret.get('length'), '—')} |")
+                if rows:
+                    body.append("")
+                    body.append("| Файл | Ключ | Длина значения |")
+                    body.append("|---|---|---|")
+                    body.extend(rows)
+                    body.append("")
+                    body.append("*Значение не приводится: показано только то, что оно "
+                                "записано в файле открытым текстом.*")
+                body.append("")
 
             # ПОЛНОТА ПО СЕКЦИЯМ. `sections_missing` перечисляет только ЖЕЛАТЕЛЬНЫЕ
             # секции. Секция, которую собирают, разбирают, но нигде не упоминают,
@@ -1021,6 +1124,41 @@ class DocBuilder:
         body.append("**Кэш торрентов (TorrServer) копировать не нужно** — он "
                     "восстанавливается загрузкой заново и занимает гигабайты.\n")
 
+        # ФОРМАТ АРХИВА И ЧТО ИЗМЕНИЛОСЬ. Страница обязана сказать, что старые
+        # архивы больше не читаются: иначе оператор узнает об этом в момент
+        # восстановления, когда отказывает единственная копия.
+        #
+        # THE ARCHIVE FORMAT AND WHAT CHANGED. The page must state that older
+        # archives are no longer readable: otherwise the operator discovers it during
+        # a restore, when the only copy fails.
+        body.append("\n## Формат архива / Archive format\n")
+        body.append("Бэкап шифруется на хосте открытым ключом и только потом "
+                    "отправляется на FTP. Схема — encrypt-then-MAC: данные "
+                    "шифрует AES-256-CBC, а поверх заголовка и шифротекста "
+                    "считается HMAC-SHA256. Тег проверяется **до** расшифровки, "
+                    "поэтому подмена по дороге отвергается, не доходя до AES.\n")
+        body.append("| Параметр | Значение |")
+        body.append("|---|---|")
+        body.append("| Мастер-секрет | 64 байта: 32 ключ AES + 32 ключ HMAC |")
+        body.append("| Обёртка ключа | RSA-4096-OAEP-SHA256 |")
+        body.append("| Шифр данных | AES-256-CBC, PKCS#7 |")
+        body.append("| Аутентификация | HMAC-SHA256, 32 байта в конце файла |")
+        body.append("")
+        body.append("> [!IMPORTANT]")
+        body.append("> **Совместимость с v1 удалена.** Архивы, снятые до версии 1.5.0, "
+                    "не содержат HMAC: повреждение шифротекста в них не "
+                    "обнаруживается, и восстановление молча вернуло бы неверные "
+                    "данные. Такие архивы **не читаются** — ни `secure_backup.sh`, "
+                    "ни `decrypt_backup.py`, и флага для их включения нет: "
+                    "переключатель был бы ровно той дырой, которую он закрывает.")
+        body.append(">")
+        body.append("> Такой архив нужно **переснять текущей версией**. Признак: "
+                    "развёрнутый мастер-ключ длиной 32 байта вместо 64.\n")
+        body.append("> **v1 compatibility has been removed.** Archives taken before "
+                    "1.5.0 carry no HMAC, so corruption in them cannot be detected. "
+                    "They are refused rather than silently restored; re-take them "
+                    "with the current version.\n")
+
         self.files["backups.md"] = "\n".join(body)
 
     def page_components(self) -> None:
@@ -1117,6 +1255,46 @@ def write_outputs(result: dict, docs_dir: str, diagrams_dir: str) -> list:
     return written
 
 
+def check_comparable(text: str) -> str:
+    """A generated page with its generation-timestamp line removed.
+
+    КАЖДАЯ СТРАНИЦА НЕСЁТ ОТМЕТКУ ВРЕМЕНИ, поэтому побайтовое сравнение не могло
+    пройти НИКОГДА: `--check` запускали в 18:14, а файл был собран в 10:18, и все
+    16 страниц объявлялись устаревшими. В результате проверка была бесполезной —
+    она не отличала реальное расхождение от собственной метки, и настоящая правка
+    в документах тонула в этом шуме.
+
+    Строка «Сгенерировано …» — единственное недетерминированное содержимое, поэтому
+    именно она исключается. Всё остальное сравнивается байт в байт, так что
+    изменения в инвентаре, парсере или шаблонах по-прежнему обнаруживаются.
+
+    EVERY page carries a timestamp, so a byte-for-byte comparison could NEVER pass:
+    `--check` ran at 18:14 against files built at 10:18 and declared all 16 pages
+    stale, making the check useless — it could not tell a real change from its own
+    marker. Only the "Сгенерировано …" line is excluded; everything else is still
+    compared byte for byte.
+
+    Module-level rather than nested inside `main()` so the behaviour can be tested
+    directly: a helper that only exists during one CLI call cannot be unit-tested,
+    and this one is the whole difference between a working and a useless CI check.
+    """
+    return "\n".join(line for line in text.split("\n")
+                     if GENERATED_MARKER not in line)
+
+
+def _matches(path: str, content: str) -> bool:
+    """True when the file holds `content` apart from the timestamp line.
+
+    The handle is closed explicitly rather than left to the garbage collector: this
+    loop runs over every page and diagram, and a leaked handle per file is avoidable
+    noise on Windows, where an open handle can also block the subsequent rewrite.
+    """
+    if not os.path.isfile(path):
+        return False
+    with open(path, "r", encoding="utf-8") as handle:
+        return check_comparable(handle.read()) == check_comparable(content)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Generate VPS documentation from the inventory.")
     parser.add_argument("--inventory")
@@ -1149,18 +1327,16 @@ def main(argv=None) -> int:
     result = DocBuilder(inv, audits, project_root).build()
 
     if args.check:
-        def _matches(path: str, content: str) -> bool:
-            """True when the file exists and already holds exactly `content`.
-
-            The handle is closed explicitly rather than left to the garbage
-            collector: this loop can run over every page and diagram, and a leaked
-            handle per file is avoidable noise on Windows, where an open handle can
-            also block the subsequent rewrite.
-            """
-            if not os.path.isfile(path):
-                return False
-            with open(path, "r", encoding="utf-8") as handle:
-                return handle.read() == content
+        # КАЖДАЯ СТРАНИЦА НЕСЁТ ОТМЕТКУ ВРЕМЕНИ, поэтому побайтовое сравнение не
+        # могло пройти НИКОГДА: `--check` запускали в 18:14, а файл был собран в
+        # 10:18, и все 16 страниц объявлялись устаревшими. В результате проверка
+        # была бесполезной — она не отличала реальное расхождение от собственной
+        # метки, и настоящая правка в документах тонула в этом шуме.
+        #
+        # The comparison lives in `check_comparable()` / `_matches()` above, at
+        # module level, so it is directly testable. Only the "Сгенерировано …" line
+        # is excluded; everything else is compared byte for byte.
+        stale = []
 
         stale = []
         for name, content in result["docs"].items():

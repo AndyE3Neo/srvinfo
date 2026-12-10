@@ -156,8 +156,17 @@ def show(plain: bytes) -> None:
             for member in tar.getmembers():
                 kind = "dir " if member.isdir() else "file"
                 print(f"      {kind} {member.size:>8} b  {member.name}")
+            # `key=value` — формат WireGuard-конфига и .env. `key: value` — формат
+            # YAML (docker-compose.yml), где лежат те же пароли. Раньше шаблон
+            # требовал `=`, поэтому `POSTGRES_PASSWORD: hunter2` из compose-файла
+            # не считался секретом и печатался целиком при `--list-contents`.
+            #
+            # `key=value` is the WireGuard/.env shape; `key: value` is the YAML
+            # shape (docker-compose.yml), holding the same passwords. The pattern
+            # required `=`, so a compose line was not counted as a secret and
+            # `--list-contents` printed it in full.
             sensitive = re.compile(
-                r"^\s*\w*(?:private|preshared|secret|password|token)\w*\s*=", re.I)
+                r"^\s*\w*(?:private|preshared|secret|password|token)\w*\s*[:=]", re.I)
             for member in tar.getmembers():
                 if not member.isfile() or member.size > 200_000:
                     continue
@@ -193,6 +202,16 @@ def main(argv=None) -> int:
                         help="показать содержимое архива, не распаковывая")
     args = parser.parse_args(argv)
 
+    # ВСЁ, ЧТО ЗДЕСЬ СОЗДАЁТСЯ, СОДЕРЖИТ СЕКРЕТЫ: расшифрованный .tar.gz — это
+    # приватные ключи WireGuard и .env с паролями. С umask по умолчанию (022) они
+    # получались 0644, то есть читаемыми для любого пользователя машины.
+    #
+    # EVERYTHING CREATED HERE HOLDS SECRETS: the decrypted .tar.gz contains
+    # WireGuard private keys and .env files. With the default umask (022) they came
+    # out 0644 — readable by every account on the machine. Set before any mkdir or
+    # write so both the directory and the files inherit it.
+    os.umask(0o077)
+
     os.makedirs(args.out, exist_ok=True)
     ftp = connect(args)
     try:
@@ -205,8 +224,20 @@ def main(argv=None) -> int:
                 prefix = "/" + args.host_dir.strip("/") + "/"
                 targets = [(p, s) for p, s in targets if p.startswith(prefix)]
             if args.name:
+                # ТОЧНОЕ СОВПАДЕНИЕ ПО МЕТКЕ, А НЕ ПРЕФИКС. `startswith(name + "-")`
+                # означал, что `--name wg` забирал и `wg-configs-…`: у наборов
+                # `wg` и `wg-configs` общий префикс, и короткое имя тянуло чужие
+                # архивы. Имя целиком — `${NAME}-${STAMP}.tar.gz.enc`, поэтому
+                # шаблон ниже фиксирует и метку, и форму отметки времени.
+                #
+                # EXACT LABEL MATCH, NOT A PREFIX. `startswith(name + "-")` made
+                # `--name wg` also fetch `wg-configs-…`, because the two presets
+                # share a prefix. The full name is `${NAME}-${STAMP}.tar.gz.enc`, so
+                # the pattern pins both the label and the timestamp shape.
+                wanted = re.compile(
+                    r"^" + re.escape(args.name) + r"-\d{8}T\d{6}Z\.tar\.gz\.enc$")
                 targets = [(p, s) for p, s in targets
-                           if os.path.basename(p).startswith(args.name + "-")]
+                           if wanted.match(os.path.basename(p))]
 
         if not targets:
             print("Ничего не найдено по заданным условиям.")

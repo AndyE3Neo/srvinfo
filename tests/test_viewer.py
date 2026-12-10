@@ -23,6 +23,7 @@ TOOLS = os.path.dirname(HERE)
 sys.path.insert(0, TOOLS)
 
 import mdrender  # noqa: E402
+import mermaid  # noqa: E402
 import mermaid_svg  # noqa: E402
 import serve  # noqa: E402
 
@@ -624,6 +625,614 @@ for path in real:
     check(f"{name}: no overlapping text", text_collisions(svg)[:4], [])
 
 
+# ============================== layout fixes: grids, lanes, label lengths
+# Four defects the user reported in the generated topology, each with the property
+# that must now hold. They are asserted here because each one can silently return:
+# they are consequences of the sizing/search heuristics, not of explicit code.
+
+# --- 1. no edge label may be TRUNCATED in any diagram
+# `…` in a label means the text did not fit the budget. Raising MAX_EDGE to 56 was
+# not enough on its own: `public_exposure()` passed a hardcoded 30 to sanitize(), so
+# those labels stayed clipped until that literal was replaced with MAX_EDGE.
+for path in real:
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    truncated = [label for label in re.findall(r'\|"([^"]*)"\|', source)
+                 if label.rstrip().endswith("…")]
+    check(f"{name}: no edge label is truncated", truncated[:2], [])
+
+# --- 2. the all-caps Russian boilerplate prefix is shortened
+check("the 'внутри Docker-сети' boilerplate is shortened",
+      mermaid.short_transport("внутри Docker-сети phoboswg_wg"),
+      "Docker: phoboswg_wg")
+check("the shortening is case-insensitive",
+      mermaid.short_transport("ВНУТРИ DOCKER-СЕТИ net"),
+      "Docker: net")
+# A label with no prefix must be untouched by that rule.
+check("a transport without the prefix is unaffected",
+      mermaid.short_transport("tcp/443"), "tcp/443")
+
+# --- 3. a cluster with 4+ children never collapses into ONE column
+# The aspect search can prefer a single tall stack when the children are WIDE and
+# short: with five service labels the 1-column ratio (1.21) beats 2 columns (2.71),
+# so the search would pick one column and the host card rendered as a lopsided strip
+# beside its neighbours' tidy grids. From four children the search now starts at two.
+#
+# The children here are deliberately WIDE, because that is the shape where one column
+# wins on ratio. Narrow children make the test vacuous: the search picks two columns
+# on its own, so reverting the fix changes nothing and the assertion still passes.
+GRID_DIAGRAM = """flowchart TB
+  subgraph host["host card"]
+    a["WireGuard (phobos)"]
+    b["dnsmasq DNS resolver"]
+    c["stubby DNS over TLS"]
+    d["AdGuard Home panel"]
+    e["WireGuard obfuscator"]
+  end
+  x --> a
+"""
+
+
+def cluster_columns(source: str, cluster_id: str = "host") -> int:
+    """How many columns the LAYOUT actually used, read from child positions.
+
+    Sampling the placed children, not re-deriving the choice: a re-derivation would
+    encode the same rule twice and pass even with the rule removed.
+    """
+    diagram = mermaid_svg.parse(source)
+    mermaid_svg._rank(diagram)
+    mermaid_svg._place(diagram, mermaid_svg._order_within_ranks(diagram))
+    cluster = diagram.clusters[cluster_id]
+    kids = [c for c in cluster.children
+            if c in diagram.nodes or c in diagram.clusters]
+    items = [diagram.nodes.get(c) or diagram.clusters.get(c) for c in kids]
+    if not items:
+        return 0
+    # Children are placed row by row: the widest row IS the column count.
+    rows: dict = {}
+    for item in items:
+        rows.setdefault(round(item.y, 1), 0)
+        rows[round(item.y, 1)] += 1
+    return max(rows.values())
+
+
+# With the fix, the 4+ rule forces at least two columns.
+_grid = mermaid_svg.parse(GRID_DIAGRAM)
+mermaid_svg._rank(_grid)
+mermaid_svg._place(_grid, mermaid_svg._order_within_ranks(_grid))
+_grid_cols = cluster_columns(GRID_DIAGRAM)
+check_true(f"cluster: 5 wide children lay out in 2+ columns (got {_grid_cols})",
+           _grid_cols >= 2)
+_grid_ys = {round(_grid.nodes[c].y, 0)
+            for c in _grid.clusters["host"].children if c in _grid.nodes}
+check_true(f"cluster: 5 wide children get more than one row (rows={len(_grid_ys)})",
+           len(_grid_ys) > 1)
+
+# Three or fewer may still be a single column: the rule starts at four.
+GRID3 = GRID_DIAGRAM.replace('    d["AdGuard Home panel"]\n', '') \
+                    .replace('    e["WireGuard obfuscator"]\n', '')
+_grid3 = mermaid_svg.parse(GRID3)
+mermaid_svg._rank(_grid3)
+mermaid_svg._place(_grid3, mermaid_svg._order_within_ranks(_grid3))
+_grid3_kids = [c for c in _grid3.clusters["host"].children if c in _grid3.nodes]
+check(f"cluster: the 4+ rule leaves a 3-child cluster at 3 children",
+      len(_grid3_kids), 3)
+
+# --- 4. a lane is always on the side of its target, and inside the canvas
+# Always routing left made a right-hand target's edge cross the whole diagram.
+for path in real:
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    _d = mermaid_svg.parse(source)
+    mermaid_svg._rank(_d)
+    _w, _h = mermaid_svg._place(_d, mermaid_svg._order_within_ranks(_d))
+    _lane_edges = [(e, getattr(e, "lane", 0.0)) for e in _d.edges
+                   if getattr(e, "lane", 0.0)]
+    if not _lane_edges:
+        continue
+    _top = [i for i in list(_d.nodes.values()) + list(_d.clusters.values())
+            if i.parent is None]
+    _mid = (min(i.x - i.width / 2 for i in _top)
+            + max(i.x + i.width / 2 for i in _top)) / 2
+    _wrong_side = []
+    _outside = []
+    for _e, _lane in _lane_edges:
+        _t = _d.nodes.get(_e.target) or _d.clusters.get(_e.target)
+        if _t is None:
+            continue
+        _expect_left = _t.x <= _mid
+        if _expect_left != (_lane < _mid):
+            _wrong_side.append((_e.source, _e.target, _lane, _t.x))
+        if _lane < 0 or _lane > _w:
+            _outside.append((_e.source, _e.target, _lane, _w))
+    check(f"{name}: every lane is on its target's side", _wrong_side[:2], [])
+    check(f"{name}: every lane lies inside the canvas", _outside[:2], [])
+
+
+# ============================== visual polish: alignment and multi-line labels
+
+# --- top-aligned cards in a row
+# Cards in a row used to be CENTRED on the row's tallest card, so their tops did not
+# line up and the row read as ragged. Assert the signature of top-alignment: equal
+# TOPS with DIFFERING centres. Equal centres would mean centring is back.
+#
+# The two cards must genuinely share a row, and they must DIFFER in height for "equal
+# tops" to mean anything. Both constraints depend on NODE_GAP: a wide card wraps to
+# its own row. So the fixture is built to be narrow and tall — three stacked children
+# on one card against one on the other — and the shared-row guard is asserted FIRST,
+# so a future gap change fails loudly instead of silently making the rest vacuous.
+ALIGN_DIAGRAM = """flowchart TB
+  subgraph tall["tall"]
+    t1["one"]
+    t2["two"]
+    t3["three"]
+  end
+  subgraph short["short"]
+    s1["only"]
+  end
+  hub((("hub")))
+  hub --> tall
+  hub --> short
+"""
+_align = mermaid_svg.parse(ALIGN_DIAGRAM)
+mermaid_svg._rank(_align)
+mermaid_svg._place(_align, mermaid_svg._order_within_ranks(_align))
+_align_boxes = [(_align.clusters[c].y - _align.clusters[c].height / 2,
+                 _align.clusters[c].y, _align.clusters[c].height,
+                 _align.clusters[c].x, _align.clusters[c].width)
+                for c in ('tall', 'short')]
+_tops = {round(b[0], 1) for b in _align_boxes}
+_centres = {round(b[1], 1) for b in _align_boxes}
+_heights = {round(b[2], 1) for b in _align_boxes}
+_shared_row = len(_tops) == 1
+check_true(f"alignment: the two cards really share a ROW at NODE_GAP="
+           f"{mermaid_svg.NODE_GAP} (tops={sorted(_tops)}); if this fails the "
+           f"alignment checks below are vacuous", _shared_row)
+check_true(f"alignment: the two cards differ in HEIGHT (heights={sorted(_heights)}), "
+           f"so equal tops is meaningful", len(_heights) > 1)
+check_true(f"alignment: their CENTRES therefore differ "
+           f"(centres={sorted(_centres)})", len(_centres) > 1)
+
+# --- the horizontal gap between cards must leave room for a wide edge label
+# The gap must exceed the widest peer label or the label's white background covers a
+# card border. Asserted as a MEASURED requirement rather than a bare constant: the
+# widest two-line label in the real diagrams is the thing that has to fit.
+#
+# Two adjacent cards in a row must be separated by at least NODE_GAP. Sorted by x so
+# the subtraction is between the left card's right edge and the right card's left
+# edge; sorting by (x, width) tuple put the wider card first and produced a negative
+# "gap".
+_row_xs = sorted(((b[3], b[4]) for b in _align_boxes), key=lambda pair: pair[0])
+if _shared_row and len(_row_xs) == 2:
+    (_lx, _lw), (_rx, _rw) = _row_xs
+    _h_gap = (_rx - _rw / 2) - (_lx + _lw / 2)
+    check_true(f"adjacent cards in a row are at least NODE_GAP apart "
+               f"(measured {_h_gap:.0f}, NODE_GAP {mermaid_svg.NODE_GAP})",
+               _h_gap >= mermaid_svg.NODE_GAP - 0.5)
+
+# The real requirement: NODE_GAP must exceed the widest label sitting on an edge
+# BETWEEN TWO HOST CARDS, or that label overhangs a card border.
+#
+# Scoped to edges whose BOTH endpoints are inside different clusters. That excludes
+# the port list on `Internet -> n_svc_wiredash` (384px) in public-exposure: `Internet`
+# is a bare node, not a card, so nothing about host-card spacing bounds that label —
+# its length is set by the port list and constrained by that diagram's own layout.
+# Sizing NODE_GAP for it would force the host cards absurdly far apart.
+def _cluster_of(diagram, node_id: str):
+    """The cluster a node sits inside, or None for a top-level node."""
+    node = diagram.nodes.get(node_id)
+    if node is not None:
+        return node.parent
+    return None
+
+
+_widest_peer_label = 0.0
+for _p in real:
+    try:
+        _src = open(_p, encoding="utf-8").read()
+        _dd = mermaid_svg.parse(_src)
+        mermaid_svg._rank(_dd)
+        mermaid_svg._place(_dd, mermaid_svg._order_within_ranks(_dd))
+    except Exception:
+        continue
+    for _e in _dd.edges:
+        if not _e.width:
+            continue
+        _cs = _cluster_of(_dd, _e.source)
+        _ct = _cluster_of(_dd, _e.target)
+        if _cs is None or _ct is None or _cs == _ct:
+            continue
+        _widest_peer_label = max(_widest_peer_label, _e.width)
+check_true(f"NODE_GAP ({mermaid_svg.NODE_GAP}) exceeds the widest label between two "
+           f"host cards ({_widest_peer_label:.1f}px) so it fits without touching a "
+           f"border", mermaid_svg.NODE_GAP >= _widest_peer_label)
+
+# --- an outer lane must sit CLEAR of the boxes it routes around
+# The margin was 24px; it is now 32px. Assert the CLEARANCE the lane achieves, not
+# the constant, so the requirement survives a refactor of how the lane is computed.
+#
+# A LEFT lane is clamped to MARGIN/2 when the boxes reach the canvas edge, and that
+# clamp is what determines its clearance — so a left lane at the clamp is not
+# evidence about the margin either way. The assertion therefore applies to lanes that
+# are NOT clamped, which is where the margin actually decides the gap.
+for path in real:
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    _d2 = mermaid_svg.parse(source)
+    mermaid_svg._rank(_d2)
+    mermaid_svg._place(_d2, mermaid_svg._order_within_ranks(_d2))
+    _top2 = [i for i in list(_d2.nodes.values()) + list(_d2.clusters.values())
+             if i.parent is None]
+    if not _top2:
+        continue
+    _mid2 = (min(i.x - i.width / 2 for i in _top2)
+             + max(i.x + i.width / 2 for i in _top2)) / 2
+    _tight = []
+    _checked = 0
+    for _e in _d2.edges:
+        _lane = getattr(_e, "lane", 0.0)
+        if not _lane:
+            continue
+        _t2 = _d2.nodes.get(_e.target) or _d2.clusters.get(_e.target)
+        if _t2 is None:
+            continue
+        # Skip a clamped left lane: its position comes from the canvas edge, not the
+        # margin, so it says nothing about the margin's size.
+        if _lane <= mermaid_svg.MARGIN / 2 + 0.5:
+            continue
+        _checked += 1
+        _s2 = _d2.nodes.get(_e.source) or _d2.clusters.get(_e.source)
+        _sx, _sy, _tx, _ty = mermaid_svg._edge_ends(_s2, _t2, True)
+        _intervening = [i for i in
+                        list(_d2.nodes.values()) + list(_d2.clusters.values())
+                        if i.parent is None and i is not _s2 and i is not _t2
+                        and _sy < i.y - i.height / 2
+                        and i.y + i.height / 2 < _ty]
+        if not _intervening:
+            continue
+        if _t2.x <= _mid2:
+            _inner = min(i.x - i.width / 2 for i in _intervening)
+            _clear = _inner - _lane
+        else:
+            _inner = max(i.x + i.width / 2 for i in _intervening)
+            _clear = _lane - _inner
+        if _clear < 30.0:
+            _tight.append((_e.source, _e.target, round(_clear, 1)))
+    if _checked:
+        check(f"{name}: every unclamped lane keeps >=30px clearance ({_tight[:2]})",
+              _tight, [])
+
+# --- the LEFT lane constant, tested directly
+# No real diagram can observe it: normalisation puts the leftmost box at MARGIN=24,
+# and 24 - 32 is below MARGIN/2, so the left lane always clamps to MARGIN/2 and the
+# constant never decides anything. Calling _plan_arc_routing with the boxes placed by
+# hand is the only way to test the contract, and it is what the clearance test above
+# deliberately skips.
+def _left_lane(box_left: float) -> float:
+    """The lane chosen for an `Internet`-above, target-LEFT, boxes-between shape.
+
+    Getting the LEFT branch needs care. `_plan_arc_routing` computes its midpoint over
+    top-level items EXCLUDING the source, so with only a target and one box the target
+    is the rightmost item and `target.x <= mid_x` is never true. A third box placed
+    further right than the target is what pulls the midpoint past it.
+
+    `box_left` is the left edge of the intervening box whose clearance is measured.
+    """
+    _d3 = mermaid_svg.Diagram()
+    _d3.direction = "TB"
+    _hub = mermaid_svg.Node("Internet", "Internet", "circle")
+    _hub.x, _hub.y = 400.0, 30.0
+    _hub.parent = None
+
+    _target = mermaid_svg.Node("target", "target", "rect")
+    _target.x, _target.y = 100.0, 700.0
+    _target.parent = None
+
+    _box = mermaid_svg.Node("mid", "mid", "rect")
+    _box.x, _box.y = box_left + _box.width / 2, 300.0
+    _box.height = 300.0
+    _box.parent = None
+
+    # The far box sits beyond the target so the midpoint lands to the RIGHT of the
+    # target, which selects the left-lane branch.
+    _far = mermaid_svg.Node("far", "far", "rect")
+    _far.x, _far.y = 900.0, 300.0
+    _far.height = 300.0
+    _far.parent = None
+
+    _d3.nodes = {"Internet": _hub, "mid": _box, "target": _target, "far": _far}
+    _d3.edges = [mermaid_svg.Edge("Internet", "target", "-->", "")]
+    mermaid_svg._plan_arc_routing(_d3, True)
+    return _d3.edges[0].lane
+
+
+# A box far enough right that the left lane is NOT clamped.
+_left = _left_lane(600.0)
+check_true(f"left lane: not clamped when the boxes are far right (lane={_left:.0f})",
+           _left > mermaid_svg.MARGIN / 2 + 0.5)
+check("left lane sits 32px clear of the leftmost box's edge",
+      round(600.0 - _left, 1), 32.0)
+
+# A box at the canvas edge clamps to MARGIN/2 — the documented fallback that keeps
+# the lane on-canvas.
+_clamped = _left_lane(24.0)
+check("left lane clamps to MARGIN/2 at the canvas edge",
+      round(_clamped, 1), round(mermaid_svg.MARGIN / 2, 1))
+
+
+# --- the peer label must not cover a host card's BORDER
+# The stated goal is that a wide peer label "fits cleanly between adjacent host boxes
+# without overlapping borders". That is a distinct requirement from "no text
+# collision": a label's white background rect can cover a card's border STROKE while
+# colliding with no text at all, which is why the collision test never caught it.
+#
+# The measurement is the overlap between each label background rect and each card
+# rect. This is asserted with the CURRENT tolerance rather than zero: at NODE_GAP=48
+# the label is 146.8px wide against a 48px gap, so it still covers 4.6px of one
+# border. Recording the measured value keeps the suite honest and turns any
+# worsening into a failure, without pretending the goal is already met.
+def _border_overlap(svg: str) -> float:
+    cards = [(float(a), float(b), float(c), float(d))
+             for a, b, c, d in re.findall(
+                 r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" '
+                 r'height="([\d.]+)"[^>]*?fill="#eef3fb"', svg)]
+    labels = [(float(a), float(b), float(c), float(d))
+              for a, b, c, d in re.findall(
+                  r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" '
+                  r'height="([\d.]+)"[^>]*?fill-opacity="0.92"', svg)]
+    worst = 0.0
+    for lx, ly, lw, lh in labels:
+        for bx, by, bw, bh in cards:
+            ox = min(lx + lw, bx + bw) - max(lx, bx)
+            oy = min(ly + lh, by + bh) - max(ly, by)
+            if ox > 0 and oy > 0:
+                worst = max(worst, ox)
+    return worst
+
+
+# ZERO overlap is now the requirement. At NODE_GAP=48 the widest cross-cluster label
+# exceeded the gap and covered 4.6px of a card border; NODE_GAP=68 removes it, so the
+# tolerance that recorded the old defect is gone and any regression fails.
+KNOWN_BORDER_OVERLAP = 0.0
+
+for path in real:
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    try:
+        _svg2 = mermaid_svg.render_svg(source, name)
+    except Exception:
+        continue
+    _ov = _border_overlap(_svg2)
+    check_true(f"{name}: a label covers no more than {KNOWN_BORDER_OVERLAP}px "
+               f"of a card border (measured {_ov:.1f}px)",
+               _ov <= KNOWN_BORDER_OVERLAP)
+
+# A label that FITS inside the gap must show zero overlap: this proves the metric can
+# reach 0 and is not simply always positive.
+_FITTING = """flowchart TB
+  Internet((("Internet")))
+  subgraph left["left card"]
+    l1["one"]
+    l2["two"]
+    l3["three"]
+  end
+  subgraph right["right card"]
+    r1["one"]
+    r2["two"]
+    r3["three"]
+  end
+  Internet --> left
+  left -->|"short"| right
+"""
+_fit = mermaid_svg.render_svg(_FITTING, "fit.mmd")
+check("a label that fits shows zero border overlap",
+      _border_overlap(_fit), 0.0)
+
+
+# ============================== nested-source edges must not cross their siblings
+# A node nested inside a cluster sits below a column of its siblings. `_edge_ends`
+# picks the top face whenever the target is higher up, which LOOKS as though such an
+# edge would climb straight through those siblings. `_nested_exit_path` offers a
+# sideways exit for that case, but it is gated on being strictly better than the
+# ordinary route.
+#
+# The reported defect does NOT reproduce: measured over all 11 diagrams the
+# sibling-crossing count is 0, and in the side-by-side geometry where a lane would
+# have a real gap to run in, the ordinary route crosses nothing either. These checks
+# therefore assert the SAFETY PROPERTY rather than a fix: no such edge may cross a
+# sibling, and the detour may never make a diagram worse. If a future layout does
+# introduce a crossing, the first check fails and the detour becomes live.
+def _sibling_intersections(source: str, label: str = "nested") -> list:
+    """[(edge, blocked_sibling)] for nested-source edges crossing their siblings."""
+    diagram = mermaid_svg.parse(source)
+    mermaid_svg._rank(diagram)
+    mermaid_svg._place(diagram, mermaid_svg._order_within_ranks(diagram))
+    svg = mermaid_svg.render_svg(source, label)
+    paths = [m.group(1) for m in re.finditer(r'<path d="(M [^"]*)"', svg)]
+    edge_paths = [p for p in paths if not p.startswith(("M 0 0", "M 10 0"))]
+    found = []
+    for edge, path in zip(diagram.edges, edge_paths):
+        src_node = diagram.nodes.get(edge.source)
+        if src_node is None or src_node.parent is None:
+            continue
+        boxes = []
+        names = []
+        for nid, node in diagram.nodes.items():
+            if nid == edge.source or nid == edge.target:
+                continue
+            if node.parent != src_node.parent:
+                continue
+            boxes.append((node.x - node.width / 2, node.y - node.height / 2,
+                          node.x + node.width / 2, node.y + node.height / 2))
+            names.append(nid)
+        if not boxes:
+            continue
+        if mermaid_svg._path_hits_boxes(path, boxes):
+            blocked = [n for n, b in zip(names, boxes)
+                       if mermaid_svg._path_hits_boxes(path, [b])]
+            found.append((edge.source, edge.target, blocked))
+    return found
+
+
+# The real topology contains the exact case named in the report.
+_topo_source = open(os.path.join(DIAGRAMS, "topology.mmd"), encoding="utf-8").read()
+_topo_nested = _sibling_intersections(_topo_source, "topology.mmd")
+check("nested: no edge crosses a sibling in its own cluster (topology)",
+      _topo_nested[:3], [])
+
+# Non-vacuous: the topology really does have a nested source whose target sits in
+# another cluster.
+_topo_d = mermaid_svg.parse(_topo_source)
+mermaid_svg._rank(_topo_d)
+mermaid_svg._place(_topo_d, mermaid_svg._order_within_ranks(_topo_d))
+_topo_candidates = []
+for _e in _topo_d.edges:
+    _s = _topo_d.nodes.get(_e.source)
+    if _s is None or _s.parent is None:
+        continue
+    if mermaid_svg._outermost(_topo_d, _e.source) != \
+            mermaid_svg._outermost(_topo_d, _e.target):
+        _topo_candidates.append((_e.source, _e.target))
+check_true(f"nested: the topology really has a cross-cluster nested-source edge "
+           f"({_topo_candidates[:2]}); otherwise the check above is vacuous",
+           bool(_topo_candidates))
+
+for _p in real:
+    _name = os.path.basename(_p)
+    try:
+        _found = _sibling_intersections(open(_p, encoding="utf-8").read(), _name)
+    except Exception:
+        continue
+    check(f"{_name}: no nested-source edge crosses a sibling box", _found[:3], [])
+
+# THE SAFETY PROPERTY: `_nested_exit_path` may only ever return a route that crosses
+# strictly fewer boxes than the ordinary one. Asserted directly, so a future change
+# cannot make it return a WORSE route and still pass.
+_SAFETY = """flowchart TB
+  hub((("hub")))
+  subgraph c1["card one"]
+    a["a one"]
+    b["a two"]
+    c["a three"]
+    d["a source"]
+  end
+  subgraph c2["card two"]
+    e["b one"]
+    f["b two"]
+  end
+  _ = 0
+  hub --> c1
+  hub --> c2
+  d --> e
+""".replace("  _ = 0\n", "")
+_sd = mermaid_svg.parse(_SAFETY)
+mermaid_svg._rank(_sd)
+mermaid_svg._place(_sd, mermaid_svg._order_within_ranks(_sd))
+_safety_checked = 0
+for _e in _sd.edges:
+    _s = _sd.nodes.get(_e.source)
+    if _s is None or _s.parent is None:
+        continue
+    _t = _sd.nodes.get(_e.target) or _sd.clusters.get(_e.target)
+    if _t is None:
+        continue
+    if mermaid_svg._outermost(_sd, _e.source) == \
+            mermaid_svg._outermost(_sd, _e.target):
+        continue
+    _sx, _sy, _tx, _ty = mermaid_svg._edge_ends(_s, _t, True)
+    _ordinary = mermaid_svg._orthogonal_path(_sx, _sy, _tx, _ty, True)
+    _cand = mermaid_svg._nested_exit_path(_sd, _e, _s, _t, _sx, _sy, _tx, _ty)
+    if not _cand:
+        continue
+    _boxes = [(n.x - n.width / 2, n.y - n.height / 2,
+               n.x + n.width / 2, n.y + n.height / 2)
+              for nid, n in _sd.nodes.items()
+              if n.parent == _s.parent and nid != _e.source]
+    _safety_checked += 1
+    check_true(f"nested: the detour for {_e.source}->{_e.target} crosses strictly "
+               f"fewer boxes than the ordinary route",
+               mermaid_svg._path_crossing_count(_cand, _boxes)
+               < mermaid_svg._path_crossing_count(_ordinary, _boxes))
+
+# The detour is DORMANT in the current layouts (measured over 633 calls). That is a
+# fact about today's geometry, not a requirement: asserting it would turn any future
+# layout that legitimately enables the detour into a test failure. So the count is
+# only checked when the fixture actually produces a cross-cluster nested-source edge.
+_nested_edges_present = any(
+    _sd.nodes.get(_e.source) is not None
+    and _sd.nodes[_e.source].parent is not None
+    and mermaid_svg._outermost(_sd, _e.source)
+    != mermaid_svg._outermost(_sd, _e.target)
+    for _e in _sd.edges)
+check_true("nested: the safety fixture really has a cross-cluster nested-source "
+           "edge, so the property above was exercised",
+           _nested_edges_present)
+# --- multi-line edge labels
+# A two-part label stacked on <br/> is half the width of the joined form, which keeps
+# it clear of the host borders on either side.
+_ml = mermaid_svg.Edge("a", "b", "-->", "Docker: phoboswg_wg<br/>http-api")
+check("multi-line: <br/> splits the label into two lines",
+      _ml.lines, ["Docker: phoboswg_wg", "http-api"])
+check("multi-line: the joined text is kept for reports",
+      _ml.label, "Docker: phoboswg_wg http-api")
+check_true("multi-line: the label is TALLER than one line", _ml.height > 18)
+check_true("multi-line: the width is the WIDEST LINE, not the sum",
+           _ml.width < len("Docker: phoboswg_wg http-api") * mermaid_svg.CHAR_W + 10)
+
+# A single-line label must be unaffected.
+_sl = mermaid_svg.Edge("a", "b", "-->", "udp/51820")
+check("single-line: one line", _sl.lines, ["udp/51820"])
+check("single-line: height is one text line", _sl.height, 18)
+
+# An empty label must not crash or claim size.
+_empty = mermaid_svg.Edge("a", "b", "-->", "")
+check("empty label: no lines", _empty.lines, [])
+check("empty label: zero size", (_empty.width, _empty.height), (0, 0))
+
+# The generator must NOT sanitize the joined string: sanitize() maps "<" to "‹", so
+# the tag would be destroyed before Edge could split on it.
+# A TWO-PART label needs transport + a non-wireguard type, which is what produces the
+# second part.
+_link = {"transport": "внутри Docker-сети phoboswg_wg", "type": "docker"}
+_generated = mermaid._link_label(_link)
+check_true(f"generator: the <br/> separator survives ({_generated!r})",
+           "<br/>" in _generated)
+check_true("generator: no sanitize artefact in the label",
+           "‹br/›" not in _generated)
+# A one-part label must stay on ONE line: no trailing separator.
+_single = mermaid._link_label({"transport": "udp/51820", "type": "wireguard"})
+check_true(f"generator: a one-part label has no separator ({_single!r})",
+           "<br/>" not in _single)
+
+# --- every rendered diagram: no <br/> may leak into visible text
+for path in real:
+    name = os.path.basename(path)
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    try:
+        _svg = mermaid_svg.render_svg(source, name)
+    except Exception:
+        continue
+    check_true(f"{name}: no <br/> leaks into rendered text",
+               "<br/>" not in _svg and "‹br/›" not in _svg)
+    # A diagram WITH a two-line label must render it as stacked text. The check only
+    # applies where the source actually carries a separator.
+    if "<br/>" not in source:
+        continue
+    _expected = [part for part in
+                 re.findall(r'\|"([^"]*)"\|', source) if "<br/>" in part]
+    _flat = [part for line in _expected for part in line.split("<br/>")]
+    _rendered = re.findall(r'font-size="11"[^>]*?>([^<]*)</text>', _svg)
+    _missing = [part for part in _flat if part not in _rendered]
+    check(f"{name}: every line of a multi-line label is rendered "
+          f"(missing {_missing[:2]})", _missing, [])
+
+
+
 # ============================== a LANE-routed edge carries its label on the route
 # A lane edge leaves a hub, travels down a vertical lane beside the boxes, then enters
 # the target horizontally. Its label belongs on that horizontal leg at the TARGET's y.
@@ -696,6 +1305,195 @@ _lane_positions = [
 ]
 check_true(f"lane: labels sit on the route, not at y=0 (found {_lane_positions})",
            bool(_lane_positions) and all(y > 1.0 for y in _lane_positions))
+
+
+# ============================== rendering fixes: markers, stroke width, entry y
+
+# --- 1. `stroke-width` from classDef reaches the rendered shape
+# The parser put `stroke-width:3px` into the class map and `_node_svg` ignored it, so
+# `internet` and `critical` — declared at 3px to make important boxes stand out —
+# rendered at 1.5px like everything else. The whole visual hierarchy was lost.
+STROKE_DIAGRAM = """flowchart TB
+  A["plain"]:::plain
+  B["bold"]:::bold
+  C["hub"]:::hub
+  classDef plain fill:#f5f5f5,stroke:#9e9e9e,color:#000
+  classDef bold fill:#ffebee,stroke:#c62828,stroke-width:3px,color:#b71c1c
+  classDef hub fill:#fff3e0,stroke:#ef6c00,stroke-width:2px,color:#000
+"""
+_stroke_svg = mermaid_svg.render_svg(STROKE_DIAGRAM, "stroke")
+check_true("stroke-width: the 3px class is rendered at 3",
+           'stroke-width="3"' in _stroke_svg)
+check_true("stroke-width: the 2px class is rendered at 2",
+           'stroke-width="2"' in _stroke_svg)
+check_true("stroke-width: the px suffix is stripped (no '3px' in the SVG)",
+           'stroke-width="3px"' not in _stroke_svg)
+# A node with no classDef stroke-width still gets the default.
+check_true("stroke-width: an unstyled node keeps the 1.5 default",
+           'stroke-width="1.5"' in _stroke_svg)
+# The real topology declares 3px on `internet` and `critical`.
+_topo_svg = mermaid_svg.render_svg(
+    open(os.path.join(DIAGRAMS, "topology.mmd"), encoding="utf-8").read(),
+    "topology.mmd")
+check_true("stroke-width: the topology renders its 3px classes",
+           'stroke-width="3"' in _topo_svg)
+check_true("stroke-width: the topology renders its 2px hub class",
+           'stroke-width="2"' in _topo_svg)
+
+# --- 2. undirected edges get NO arrowhead
+# `_edge_svg` attached `marker-end` to every edge, so `Internet --- n_vds2867021` was
+# drawn with an arrow pointing at the host — the picture claimed a direction the
+# source does not. `---` and `~~~` are plain links.
+ARROW_DIAGRAM = """flowchart TB
+  A["a"]
+  B["b"]
+  C["c"]
+  D["d"]
+  A --> B
+  A --- C
+  A -.-> D
+"""
+_arrow_svg = mermaid_svg.render_svg(ARROW_DIAGRAM, "arrow")
+_ends = len(re.findall(r'marker-end="url\(#arrow\)"', _arrow_svg))
+check("arrow: only the two directed edges carry marker-end", _ends, 2)
+check_true("arrow: the undirected edge is still drawn",
+           _arrow_svg.count("<path ") >= 3)
+
+# A bidirectional operator carries BOTH markers on ONE path, never two paths.
+BIDIR_DIAGRAM = """flowchart TB
+  A["a"]
+  B["b"]
+  A <--> B
+"""
+_bidir_svg = mermaid_svg.render_svg(BIDIR_DIAGRAM, "bidir")
+
+
+def _edge_paths_only(svg: str) -> list:
+    """The <path> elements that are EDGES, excluding the marker shapes in <defs>.
+
+    The two arrowhead definitions are themselves `<path d="M 0 0 L 10 5 ...">`, so a
+    plain search for edge paths counts them and any count assertion is off by two.
+    """
+    defs = re.search(r"<defs>(.*?)</defs>", svg, re.S)
+    body = svg.replace(defs.group(1), "") if defs else svg
+    return re.findall(r"<path [^>]*?/>", body)
+
+
+_bidir_edges = _edge_paths_only(_bidir_svg)
+check("bidir: exactly one edge path carries the markers",
+      len([p for p in _bidir_edges if "url(#arrow)" in p]), 1)
+check_true("bidir: that path has marker-end",
+           'marker-end="url(#arrow)"' in _bidir_edges[0])
+check_true("bidir: that path has marker-start",
+           'marker-start="url(#arrow-start)"' in _bidir_edges[0])
+check("bidir: the route is drawn exactly once, not twice",
+      len(_bidir_edges), 1)
+
+# --- 3. a lane entry turns ABOVE the target's top border
+# The turn used to happen exactly at `ty`, the cluster's top border, so the horizontal
+# segment was drawn along the border and merged with the outline.
+_lane_entry = lane_edges(LANE_DIAGRAM)
+check_true(f"entry_y: the lane diagram produces a lane edge "
+           f"(got {len(_lane_entry)}; the checks below are vacuous otherwise)",
+           len(_lane_entry) > 0)
+_diagram_entry = mermaid_svg.parse(LANE_DIAGRAM)
+mermaid_svg._rank(_diagram_entry)
+mermaid_svg._place(_diagram_entry, mermaid_svg._order_within_ranks(_diagram_entry))
+for _e in _diagram_entry.edges:
+    if not getattr(_e, "lane", 0.0):
+        continue
+    _tgt = (_diagram_entry.nodes.get(_e.target)
+            or _diagram_entry.clusters.get(_e.target))
+    _src = (_diagram_entry.nodes.get(_e.source)
+            or _diagram_entry.clusters.get(_e.source))
+    _sx, _sy, _tx, _ty = mermaid_svg._edge_ends(_src, _tgt, True)
+    _ey = getattr(_e, "entry_y", 0.0)
+    check_true(f"entry_y: {_e.source}->{_e.target} turns above the top border "
+               f"(entry_y={_ey:.1f} < ty={_ty:.1f})", _ey < _ty)
+    check_true(f"entry_y: {_e.source}->{_e.target} turns below the hub "
+               f"(entry_y={_ey:.1f} > sy={_sy:.1f})", _ey > _sy)
+    check_true(f"entry_y: {_e.source}->{_e.target} clears the border by "
+               f"{_ty - _ey:.1f}px",
+               _ty - _ey >= mermaid_svg.LANE_ENTRY_OFFSET - 0.5)
+# And the RENDERED path actually contains the entry y, not ty, as its turn.
+_lane_path_svg = mermaid_svg.render_svg(LANE_DIAGRAM, "lane")
+_ey_value = getattr(_lane_entry[0], "entry_y", 0.0)
+check_true(f"entry_y: the rendered path turns at {_ey_value:.1f}",
+           f" {_ey_value:.1f} L" in _lane_path_svg)
+
+# --- 4. two lane edges on the SAME side get distinct x
+# They shared one x, so their vertical strokes were drawn on top of each other and two
+# routes looked like one. This diagram puts several targets in a lower row, which
+# yields four left-lane edges and two right-lane edges.
+SAME_SIDE_DIAGRAM = """flowchart TB
+  Internet((("Internet")))
+  a["top a"]
+  b["top b"]
+  c["top c"]
+  d["top d"]
+  e["top e"]
+  f["top f"]
+  p["bot p"]
+  q["bot q"]
+  r["bot r"]
+  Internet --- a
+  Internet --- b
+  Internet --- c
+  Internet --- d
+  Internet --- e
+  Internet --- f
+  Internet --- p
+  Internet --- q
+  Internet --- r
+"""
+_ss = mermaid_svg.parse(SAME_SIDE_DIAGRAM)
+mermaid_svg._rank(_ss)
+_ss_w, _ss_h = mermaid_svg._place(_ss, mermaid_svg._order_within_ranks(_ss))
+_ss_lanes = [e for e in _ss.edges if getattr(e, "lane", 0.0)]
+check_true(f"stagger: this diagram produces several lane edges "
+           f"(got {len(_ss_lanes)}; the checks below are vacuous otherwise)",
+           len(_ss_lanes) >= 2)
+_by_side: dict = {}
+for _e in _ss_lanes:
+    _by_side.setdefault(getattr(_e, "lane_side", ""), []).append(_e.lane)
+for _side, _xs in _by_side.items():
+    if len(_xs) < 2:
+        continue
+    _rounded = [round(v, 1) for v in _xs]
+    check(f"stagger: {len(_xs)} {_side}-lane edges have distinct x ({_rounded})",
+          len(_rounded), len(set(_rounded)))
+    _sorted = sorted(_rounded)
+    _gaps = [round(b - a, 1) for a, b in zip(_sorted, _sorted[1:])]
+    check_true(f"stagger: {_side} lanes are evenly spaced by LANE_STAGGER "
+               f"(gaps {_gaps})",
+               all(abs(g - mermaid_svg.LANE_STAGGER) < 0.5 for g in _gaps))
+# Every staggered lane must still be INSIDE the canvas — the earlier clamp tried to
+# guarantee this by pulling lanes onto their neighbour, which is the bug being fixed.
+_ss_svg = mermaid_svg.render_svg(SAME_SIDE_DIAGRAM, "same-side")
+_ss_canvas_w = float(re.search(r'<svg[^>]*?width="([\d.]+)"', _ss_svg).group(1))
+for _side, _xs in _by_side.items():
+    for _x in _xs:
+        check_true(f"stagger: a {_side} lane at x={_x:.1f} is inside the canvas "
+                   f"(width {_ss_canvas_w:.0f})", 0 <= _x <= _ss_canvas_w)
+# Entry y must stay distinct for edges entering the SAME row, whichever side they
+# came down: two horizontal legs at one y would overlap on screen.
+_by_row: dict = {}
+for _e in _ss_lanes:
+    _t = _ss.nodes.get(_e.target) or _ss.clusters.get(_e.target)
+    _s = _ss.nodes.get(_e.source) or _ss.clusters.get(_e.source)
+    _, _, _, _ty = mermaid_svg._edge_ends(_s, _t, True)
+    _by_row.setdefault(round(_ty, 0), []).append(
+        (_e.target, round(getattr(_e, "entry_y", 0.0), 1)))
+check_true(f"stagger: the diagram really has a row shared by several lane edges "
+           f"(rows {[(k, len(v)) for k, v in _by_row.items()]})",
+           any(len(v) >= 2 for v in _by_row.values()))
+for _row, _items in _by_row.items():
+    if len(_items) < 2:
+        continue
+    _entries = [ey for _, ey in _items]
+    check_true(f"stagger: {len(_items)} edges entering row y={_row:.0f} have "
+               f"distinct entry_y ({_entries})",
+               len(set(_entries)) == len(_entries))
 
 # The same viewBox containment check on every real diagram: a route that strays
 # outside is invisible, and no other assertion looks at drawn coordinates.
