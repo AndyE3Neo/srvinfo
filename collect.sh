@@ -201,7 +201,19 @@ elif [ -r ./capture_routing.sh ]; then
 else
   section routing_capture
   echo "[capture_routing.sh not found: routing scripts and ipset contents not captured]"
-  echo "[place it at /usr/local/bin/capture_routing.sh or beside collect.sh]"
+  # Текст обязан называть ТЕКУЩИЙ КАТАЛОГ, а не «рядом с collect.sh»: проверка
+  # выше — `./capture_routing.sh`, то есть путь относительно cwd, а не каталога
+  # самого скрипта. Сообщение «beside collect.sh» отправляло читателя класть файл
+  # рядом со скриптом в /usr/local/bin, где проверка его не найдёт, если запуск
+  # идёт из другого места.
+  #
+  # The message must name the CURRENT DIRECTORY, not "beside collect.sh": the check
+  # above is `./capture_routing.sh`, i.e. relative to cwd, not to the directory of
+  # the script itself. "beside collect.sh" sent the reader to put the file next to
+  # the script in /usr/local/bin, where this lookup will not find it when run
+  # elsewhere. No apostrophes in this comment: one would close the quoted string.
+  echo "[searched: /usr/local/bin/, /root/, and the current directory ($PWD)]"
+  echo "[put capture_routing.sh in the CURRENT directory, or in /usr/local/bin or /root]"
   end_section routing_capture
 fi
 
