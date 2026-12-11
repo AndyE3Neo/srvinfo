@@ -37,6 +37,14 @@ import tarfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
 PROJECT = os.path.dirname(TOOLS)
+# Two layouts must both work. In the owner's tree this file sits in `tools/tests/`,
+# so PROJECT is the repo root. The published repo is flat: the test sits in
+# `tests/` and the scripts sit at the root, so `os.path.dirname(TOOLS)` points one
+# level ABOVE the checkout — on a normal clone, the user's home directory. Every
+# PROJECT-relative path (`.secrets/`, `*.txt`) then read outside the repository.
+# Anchor on the scripts instead of on depth: if TOOLS holds them, TOOLS is the root.
+if not os.path.isfile(os.path.join(PROJECT, "tools", "secure_backup.sh")):
+    PROJECT = TOOLS
 sys.path.insert(0, TOOLS)
 
 FAILURES: list[str] = []
@@ -123,6 +131,12 @@ if not os.path.isfile(PUB_KEY_PATH):
         PRIV_KEY_PATH = os.path.join(TOOLS, "backup-private.pem")
 
 check_true("the public key exists and is committed-able", os.path.isfile(PUB_KEY_PATH))
+
+# Keep the path of the key that is actually committed BEFORE the ephemeral branch
+# below replaces PUB_KEY_PATH. In the published layout the private key is absent,
+# so that branch fires and the leak scan used to end up scanning a key generated
+# seconds earlier — never the `backup-public.pem` that ships to every host.
+SHIPPED_PUB = PUB_KEY_PATH
 
 # The private key is GITIGNORED, so it is absent on a clean checkout or in CI.
 # Generating an ephemeral keypair keeps the round-trip tests running there instead
@@ -740,11 +754,16 @@ check_true("the config file's permissions are checked",
 # ==================================================== line endings
 # A CRLF shell script fails on Linux with a confusing
 # `/usr/bin/env: 'bash\r': No such file or directory`.
-for rel in ("tools/secure_backup.sh", "tools/capture_routing.sh", "tools/collect.sh"):
-    path = os.path.join(PROJECT, rel)
+# Resolve each script next to the test, not under a hardcoded `tools/` subtree: in
+# the published layout the scripts sit at the repo root, so `PROJECT/tools/<name>`
+# did not exist there and all three checks silently vanished — the very defect
+# (a check that never runs) they exist to catch.
+for _name in ("secure_backup.sh", "capture_routing.sh", "collect.sh"):
+    path = os.path.join(TOOLS, _name)
+    check_true(f"{_name} is present to check", os.path.isfile(path))
     if os.path.isfile(path):
         data = open(path, "rb").read()
-        check_true(f"{os.path.basename(rel)} uses LF line endings", b"\r\n" not in data)
+        check_true(f"{_name} uses LF line endings", b"\r\n" not in data)
 
 
 # ==================================================== fetch_backup.py (retrieval)
@@ -1125,7 +1144,7 @@ PUBLISHED = [
     os.path.join(TOOLS, "collect.sh"),
     os.path.join(TOOLS, "capture_routing.sh"),
     os.path.abspath(__file__),
-    PUB_KEY_PATH,
+    SHIPPED_PUB,
 ]
 ANON_PATTERNS = [
     ("an absolute Windows home path", re.compile(r'[A-Za-z]:\\+Users\\+[A-Za-z]')),
