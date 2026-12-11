@@ -351,6 +351,36 @@ def _strip_namespaces(root) -> None:
             element.tag = element.tag.split("}", 1)[1]
 
 
+def _explain_empty(every: list, service: list, args) -> None:
+    """Объяснить пустой результат. «Ничего не найдено» одинаково выглядит и при
+    неверных ключах, и при пустом бакете, и при фильтре, отсеявшем всё, — а это
+    три разные причины с тремя разными действиями."""
+    if not every:
+        print("  Хранилище доступно и подпись принята — бакет пуст.")
+        print("  Запустите secure_backup.sh на хосте, чтобы загрузить первый архив.")
+        return
+
+    if service and not any(not os.path.basename(k).startswith(".") for k, _ in every):
+        hosts = sorted({k.split("/")[1] for k in
+                        (key for key, _ in service) if k.count("/") >= 2})
+        print("  Подпись принята: хранилище отвечает, ключи верные.")
+        print(f"  Служебные объекты есть у {len(hosts)} хост(ов): "
+              + ", ".join(hosts))
+        print("  Архивов нет ни у одного. Значит, хост дошёл до хранилища и")
+        print("  записал маркер, но загрузка архива не состоялась — смотрите")
+        print("  вывод secure_backup.sh на самом хосте (код возврата 2).")
+        if getattr(args, "host_dir", None) or getattr(args, "name", None):
+            print("  Фильтр здесь ни при чём: подходящих объектов нет вовсе.")
+        return
+
+    print(f"  В хранилище {len(every)} объект(ов), но ни один не подошёл под фильтр.")
+    if getattr(args, "host_dir", None):
+        print(f"  --host-dir {args.host_dir}: каталога с таким именем нет.")
+    if getattr(args, "name", None):
+        print(f"  --name {args.name}: метки с таким именем нет.")
+    print("  Без фильтров покажет всё: python fetch_backup.py --list")
+
+
 # ------------------------------------------------------------------ вывод
 def display(key: str) -> str:
     """Ключ в прежнем виде пути: без префикса collect/ и с ведущим слэшем."""
@@ -464,9 +494,12 @@ def main(argv=None) -> int:
             targets = [(display(key), -1, key)]
         else:
             every = store.list_objects()
+            # Служебные объекты вроде `collect/<host>/.probe` доказывают, что хост
+            # сходил в хранилище и подпись принята. Их не показываем, но и не
+            # выбрасываем молча: по ним считается диагностика ниже.
+            service = [(key, size) for key, size in every
+                       if os.path.basename(key).startswith(".")]
             targets = [(display(key), size, key) for key, size in every
-                       # Служебные объекты хранилища начинаются с точки и
-                       # бэкапами не являются; показывать их в списке — шум.
                        if not os.path.basename(key).startswith(".")]
             if args.host_dir:
                 prefix = "/" + args.host_dir.strip("/") + "/"
@@ -489,6 +522,8 @@ def main(argv=None) -> int:
 
         if not targets:
             print("Ничего не найдено по заданным условиям.")
+            if not args.get:
+                _explain_empty(every, service, args)
             return 1
 
         print(f"=== найдено {len(targets)} файл(ов) ===")

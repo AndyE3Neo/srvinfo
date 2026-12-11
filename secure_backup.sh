@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  secure_backup.sh — encrypt locally, then upload to S3 (Timeweb Cloud)
-#  Версия / Version: 1.6.0
+#  Версия / Version: 1.7.0
 #
 #  ЗАЧЕМ / WHY
 #    Раньше файлы уезжали по ОТКРЫТОМУ FTP. Хранилище теперь — S3 по HTTPS, но
@@ -34,6 +34,15 @@
 #
 #    awscli НЕ нужен: подпись SigV4 считается локально из curl + openssl + od.
 #
+#  МАРКЕР ДОСТУПА / ACCESS MARKER
+#    Перед архивом пишется крошечный объект collect/<host>/.probe. Он нужен не
+#    хосту, а оператору: пустой листинг на его машине иначе одинаково выглядит и
+#    при неверных ключах, и при «ключи верные, но архив не уехал». Маркер
+#    необязателен — его сбой не валит бэкап.
+#
+#    A tiny collect/<host>/.probe object is written before the archive so an empty
+#    listing can be told apart from "the keys are wrong". Best-effort by design.
+#
 #  Usage / Использование:
 #     ./secure_backup.sh --what etc-wireguard
 #     ./secure_backup.sh --path /etc/wireguard --name wg-configs
@@ -42,7 +51,7 @@
 # ==============================================================================
 set -uo pipefail
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 
 # НАСТРОЙКИ НЕ ХРАНЯТСЯ ЗДЕСЬ. Этот файл лежит в ПУБЛИЧНОМ репозитории, поэтому
 # в нём нет ни адреса хранилища, ни логина, ни пароля, ни имён хостов владельца.
@@ -549,6 +558,25 @@ $(sha256_hex_text "$canonical_request")"
     || return 1
 }
 
+# ------------------------------------------------------------------ probe
+# МАРКЕР ДОСТУПА. Крошечный объект `collect/<host>/.probe`, который пишется ПЕРЕД
+# архивом. Смысл — различить две одинаковые на вид причины пустого листинга на
+# машине оператора: «ключи неверные» и «ключи верные, но архив не загрузился».
+# Без маркера обе выглядят как «ничего не найдено», и оператор идёт чинить не то.
+#
+# Маркер необязателен: если он не записался, а архив записался — это не ошибка, и
+# скрипт не должен падать из-за диагностики. Поэтому результат игнорируется, а
+# сбой лишь упоминается в предупреждении.
+#
+# THE ACCESS MARKER. A tiny `collect/<host>/.probe` object written BEFORE the
+# archive, so an empty listing on the operator's machine can be told apart from
+# "the keys are wrong": both printed the same line and sent the operator to fix the
+# wrong thing. Best-effort by design — a failed marker must not fail the backup.
+write_probe() {
+  local probe_file="$1" key="$S3_PREFIX/$HOST/.probe"
+  upload_file "$probe_file" "$key" >/dev/null 2>&1
+}
+
 # ------------------------------------------------------------------ retention
 # Ротация ЗДЕСЬ — только ЛОКАЛЬНАЯ, чтобы не забить диск стейджинга.
 #
@@ -710,6 +738,17 @@ if [ "$UPLOAD" -eq 1 ]; then
   # Ключ объекта: collect/<host>/<name>-<stamp>.tar.gz.enc. Префикс collect/
   # общий для всех наборов и хостов — по нему же листает fetch_backup.py.
   REMOTE="${S3_PREFIX}/${HOST}/${NAME}-${STAMP}.tar.gz.enc"
+
+  # Маркер доступа — ДО архива. Если он запишется, а архив нет, оператор увидит
+  # на своей машине «подпись принята, архивов нет» вместо невнятного «ничего не
+  # найдено». Отметка времени в маркере нужна, чтобы отличить свежий маркер от
+  # забытого полугодовой давности.
+  PROBE_FILE="$STAGE/.probe"
+  printf 'probe %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$PROBE_FILE" \
+    && write_probe "$PROBE_FILE" \
+    || warn "маркер доступа записать не удалось (на бэкап не влияет)"
+  rm -f "$PROBE_FILE"
+
   say "Отправляю на https://$S3_ENDPOINT/$S3_BUCKET/$REMOTE"
   if upload_file "$ENC" "$REMOTE"; then
     ok "Загружено. Локальную копию можно удалить: rm -f $ENC"

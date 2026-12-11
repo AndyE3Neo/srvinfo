@@ -471,6 +471,26 @@ check_true("Object Lock / lifecycle are named as the replacement",
 check_true("prune_local still exists", re.search(r"prune_local\s*\(\s*\)", SOURCE) is not None)
 check_true("local retention is bounded", "tail -n" in SOURCE or "keep" in SOURCE)
 
+# THE ACCESS MARKER must be written by the UPLOADER, before the archive. The
+# diagnostic in fetch_backup.py reads it to tell "keys are wrong" from "keys are
+# right but nothing was uploaded" — two states that printed the same line before.
+# A diagnostic that depends on a file nobody writes is worse than no diagnostic:
+# it would report "no host ever reached the store" on a healthy fleet.
+check_true("the uploader writes an access marker", "write_probe" in SOURCE)
+# The comparison must be guarded: `str.find` returns -1 when the needle is absent, so
+# `find(marker) < find(archive)` is TRUE for a script with no marker at all. That is
+# the vacuous-assertion shape this file has been bitten by before.
+_probe_at = SOURCE.find('write_probe "$PROBE_FILE"')
+_upload_at = SOURCE.find('upload_file "$ENC" "$REMOTE"')
+check_true("both the marker call and the archive upload are present",
+           _probe_at >= 0 and _upload_at >= 0)
+check_true("the marker is written before the archive",
+           _probe_at >= 0 and _upload_at >= 0 and _probe_at < _upload_at)
+check_true("a failed marker does not fail the backup",
+           re.search(r'write_probe "\$PROBE_FILE" \\\n\s*\|\| warn', SOURCE) is not None)
+check_true("the marker key is under the host's own directory",
+           'key="$S3_PREFIX/$HOST/.probe"' in SOURCE)
+
 
 # ============================================ upload key and prune path agreement
 # The key the uploader writes must be the key fetch_backup.py looks for. These two
@@ -782,6 +802,25 @@ if os.path.isfile(FETCH):
                              fetch_src))
     check_true("the store address comes from the environment or a config file",
                "BACKUP_S3_ENDPOINT" in fetch_src and 'conf.get(name)' in fetch_src)
+
+    # AN EMPTY RESULT MUST EXPLAIN ITSELF. "Ничего не найдено" printed the same line
+    # whether the keys were wrong, the bucket was empty, or a filter excluded
+    # everything — three causes with three different fixes. The probes proved all
+    # five hosts had authenticated, and the tool still looked like a credential
+    # failure.
+    check_true("an empty listing distinguishes its causes",
+               "_explain_empty" in fetch_src)
+    check_true("it reports that authentication succeeded when only probes exist",
+               "ключи верные" in fetch_src)
+    check_true("it says the bucket is empty when there are no objects at all",
+               "бакет пуст" in fetch_src)
+    check_true("it names the filter when the filter is what excluded everything",
+               "под фильтр" in fetch_src)
+    # Service objects must drive that diagnosis. Dropping them BEFORE the filter
+    # would make every `--host-dir` run look like a keys failure.
+    _dotless = fetch_src[:fetch_src.find("targets = [(display(key)")]
+    check_true("service objects are captured before filtering",
+               "startswith(\".\")" in _dotless)
     check_true("a missing credential is an explicit error, not a silent failure",
                "нет доступа к хранилищу" in fetch_src)
 

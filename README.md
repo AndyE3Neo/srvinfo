@@ -144,6 +144,22 @@ Downloads land in `backup-downloads/<host>/`. Objects are addressed path-style,
 The fetcher is standard library only — no `boto3`, no `pip install` — so it runs on
 any machine with Python 3.8+.
 
+### When the listing comes back empty
+
+An empty list has three different causes and the fix differs for each, so the tool
+prints which one it found instead of a bare "nothing found":
+
+| What it says | What it means |
+| --- | --- |
+| the bucket is empty | The keys are right and there is nothing stored yet. Run `secure_backup.sh` on a host. |
+| the signature was accepted, service objects exist, no archives | Each host authenticated and left its `collect/<host>/.probe` marker, but no archive was uploaded. Look at that host's `secure_backup.sh` output and its exit code 2. |
+| N objects, none matched the filter | The store has data; `--host-dir` or `--name` excluded all of it. Run `--list` without filters. |
+
+The `.probe` marker is written by `secure_backup.sh` itself, just before the archive,
+and is the difference between "the credentials are wrong, from here" and "the
+credentials work, from the host". It is never listed as an archive, and a failed
+marker does not fail the backup.
+
 > **Archive format.** `secure_backup.sh` below 1.5.0 wrote archives with no HMAC;
 > those are **refused** by the current decryptor rather than restored unchecked.
 > Re-take them with the current script.
