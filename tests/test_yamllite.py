@@ -276,8 +276,15 @@ corrupt = [
 check(f"no mojibake in loaded values: {corrupt[:2]}", corrupt, [])
 
 # The live inventory must also parse and be mojibake-free, whatever it contains.
-for filename in ("meta.yaml", "servers.yaml", "services.yaml", "containers.yaml",
-                 "interconnects.yaml", "clients.yaml", "networks.yaml", "domains.yaml"):
+# Its absence is not a defect: the live tree is the owner's private data and is not
+# published. Check the files that are actually there, and say how many were checked,
+# so a published checkout reports "0 live files" instead of eight errors about paths
+# the operator never had.
+_LIVE_PRESENT = [name for name in ("meta.yaml", "servers.yaml", "services.yaml",
+                                  "containers.yaml", "interconnects.yaml",
+                                  "clients.yaml", "networks.yaml", "domains.yaml")
+                 if os.path.isfile(os.path.join(INVENTORY, name))]
+for filename in _LIVE_PRESENT:
     try:
         live = load_live(filename)
     except Exception as exc:  # a broken live inventory is the validator's job to report
@@ -285,6 +292,8 @@ for filename in ("meta.yaml", "servers.yaml", "services.yaml", "containers.yaml"
         CHECKS += 1
         continue
     check_true(f"live {filename} parses", live is not None)
+
+print(f"  live inventory files checked: {len(_LIVE_PRESENT)}")
 
 if FAILURES:
     print(f"FAILED ({len(FAILURES)} of {CHECKS} checks)")
