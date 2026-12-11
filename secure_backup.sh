@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  secure_backup.sh — encrypt locally, then upload to the FTP target
-#  Версия / Version: 1.5.0
+#  secure_backup.sh — encrypt locally, then upload to S3 (Timeweb Cloud)
+#  Версия / Version: 1.6.0
 #
 #  ЗАЧЕМ / WHY
-#    FTP-хранилище передаёт данные ОТКРЫТО (проверено: AUTH TLS объявлен, но
-#    PROT P не работает, SFTP закрыт). Значит шифровать надо ДО отправки, на
-#    самом хосте. Скрипт делает именно это: шифрует, потом отдаёт на FTP.
+#    Раньше файлы уезжали по ОТКРЫТОМУ FTP. Хранилище теперь — S3 по HTTPS, но
+#    шифрование на хосте ОСТАЛОСЬ: TLS защищает передачу, а не хранение, и
+#    права на бакет могут измениться без нашего участия. Шифруем ДО отправки.
 #
-#    The FTP target transfers in the clear (AUTH TLS advertised, PROT P broken,
-#    SFTP closed). Encryption therefore happens ON THE HOST, before upload.
+#    Files used to travel over plain FTP. The store is now S3 over HTTPS, but
+#    encryption still happens ON THE HOST: TLS protects transit, not the object
+#    at rest, and bucket permissions can change without our knowledge.
 #
 #  МОДЕЛЬ БЕЗОПАСНОСТИ / SECURITY MODEL
 #    * На хосте лежит ТОЛЬКО ОТКРЫТЫЙ ключ. Приватный не покидает машину
@@ -28,7 +29,10 @@
 #    openssl  — единственный криптоинструмент, наличие которого подтверждено на
 #               ВСЕХ пяти хостах (секция tls_certificates его запускает).
 #    curl     — для отправки. Проверяется в рантайме, а не предполагается.
-#    tar/gzip — если собираем каталог, а не один файл.
+#    od       — превратить HMAC в hex для подписи запроса (coreutils).
+#    tar/gzip  — если собираем каталог, а не один файл.
+#
+#    awscli НЕ нужен: подпись SigV4 считается локально из curl + openssl + od.
 #
 #  Usage / Использование:
 #     ./secure_backup.sh --what etc-wireguard
@@ -38,7 +42,7 @@
 # ==============================================================================
 set -uo pipefail
 
-VERSION="1.5.0"
+VERSION="1.6.0"
 
 # НАСТРОЙКИ НЕ ХРАНЯТСЯ ЗДЕСЬ. Этот файл лежит в ПУБЛИЧНОМ репозитории, поэтому
 # в нём нет ни адреса хранилища, ни логина, ни пароля, ни имён хостов владельца.
@@ -48,22 +52,31 @@ VERSION="1.5.0"
 # come from one root-only file on the host.
 #
 #   /etc/vps-backup.conf   (chmod 600, root)
-#       host=backup.example.net
-#       port=21
-#       dir=/backups
-#       user=<login>
-#       pass=<password>
+#       s3_bucket=<bucket-id>
+#       s3_endpoint=s3.twcstorage.ru
+#       s3_region=ru-1
+#       s3_access_key=<access-key>
+#       s3_secret_key=<secret-key>
 #       pubkey=/etc/vps-backup.pub
 #
 # Переменные окружения имеют приоритет — удобно для разового запуска:
 #   BACKUP_CONF=/path/to/conf ./secure_backup.sh ...
+#
+# S3_* (bucket, endpoint, region, access key, secret key) можно перекрыть
+# переменными BACKUP_S3_* — они сильнее файла.
 CONF_FILE="${BACKUP_CONF:-/etc/vps-backup.conf}"
 PUBKEY="${BACKUP_PUBKEY:-/etc/vps-backup.pub}"
 STAGE="${BACKUP_STAGE:-/var/backups/vps-encrypted}"
 KEEP="${BACKUP_KEEP:-5}"
 
 # Заполняются из CONF_FILE в read_conf(). Пусто = ещё не прочитано.
-FTP_HOST=""; FTP_PORT=""; FTP_DIR=""; FTP_USER=""; FTP_PASS=""
+S3_BUCKET=""; S3_ENDPOINT=""; S3_REGION=""
+S3_ACCESS_KEY=""; S3_SECRET_KEY=""
+# Подпись SigV4. Регион в Timeweb Cloud — ru-1 (в подписи участвует как есть).
+S3_ENDPOINT_DEFAULT="s3.twcstorage.ru"
+S3_REGION_DEFAULT="ru-1"
+# Ключ, по которому S3 разложит объекты: collect/<host>/<name>-<stamp>.tar.gz.enc
+S3_PREFIX="collect"
 
 RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; RST=$'\033[0m'
 say()  { printf '%s\n' "$*"; }
@@ -76,15 +89,16 @@ have() { command -v "$1" >/dev/null 2>&1; }
 usage() {
   sed -n '3,40p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
   cat <<'USAGE'
-secure_backup.sh — encrypt on the host, then upload to FTP
+secure_backup.sh — encrypt on the host, then upload to an S3 bucket
 
   --what PRESET     back up a ready-made set (see --list); the preset name becomes
                     the archive label, so --name is not needed with it
   --path DIR        directory or file to back up (repeatable)
   --name NAME       label used in the archive name (required with --path only)
-  --keep N          how many archives to keep locally AND remotely (default 5)
+  --keep N          how many archives to keep locally (default 5); the store's own
+                    retention is server-side (Object Lock + lifecycle)
   --no-upload       encrypt only; leave the file in the staging directory
-  --list            list the presets, then what is staged and what is on the FTP
+  --list            list the presets, then what is staged locally
   --help            this text
 
 Examples / Примеры:
@@ -94,7 +108,7 @@ Examples / Примеры:
   secure_backup.sh --path /root/myapp --name myapp
   secure_backup.sh --no-upload --what etc-wireguard     # test, uploads nothing
 
-Requires: openssl, tar, curl. The PUBLIC key must be at /etc/vps-backup.pub and the
+Requires: openssl, tar, curl, od. The PUBLIC key must be at /etc/vps-backup.pub and the
 connection settings at /etc/vps-backup.conf (chmod 600, root only).
 USAGE
 }
@@ -182,6 +196,10 @@ preflight() {
     have curl || die "curl не найден, а --no-upload не указан.
   Установить: apt-get install -y curl
   Либо запустить с --no-upload и забрать файл вручную."
+    # od нужен подписи: HMAC отдаётся двоичным, а SigV4 требует hex.
+    have od || die "od не найден, а он нужен для подписи запроса (HMAC -> hex).
+  Установить: apt-get install -y coreutils
+  Либо запустить с --no-upload и забрать файл вручную."
     if [ ! -r "$CONF_FILE" ]; then
       # Сообщение собирается через printf, а не через многострочную строку в
       # кавычках: так его видно целиком и оно не зависит от того, как оболочка
@@ -189,8 +207,9 @@ preflight() {
       printf '%s\n' "нет файла настроек: $CONF_FILE" \
         "Создайте его (доступ только root):" \
         "   install -m 600 /dev/null $CONF_FILE" \
-        "   printf 'host=%s\\nport=21\\ndir=%s\\nuser=%s\\npass=%s\\n' \\" \
-        "     <адрес> <каталог> <логин> <пароль> > $CONF_FILE" >&2
+        "   printf 's3_bucket=%s\\ns3_endpoint=%s\\ns3_region=%s\\n" \
+        "s3_access_key=%s\\ns3_secret_key=%s\\n' \\" \
+        "     <bucket-id> <endpoint> <region> <access-key> <secret-key> > $CONF_FILE" >&2
       exit 1
     fi
     local mode
@@ -282,25 +301,29 @@ read_conf() {
     key="$(printf '%s' "$key" | tr -d '[:space:]')"
     value="$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     case "$key" in
-      host)   FTP_HOST="$value" ;;
-      port)   FTP_PORT="$value" ;;
-      dir)    FTP_DIR="$value" ;;
-      user)   FTP_USER="$value" ;;
-      pass)   FTP_PASS="$value" ;;
-      pubkey) PUBKEY="$value" ;;
+      s3_bucket|bucket)         S3_BUCKET="$value" ;;
+      s3_endpoint|endpoint)     S3_ENDPOINT="$value" ;;
+      s3_region|region)         S3_REGION="$value" ;;
+      s3_access_key|access_key) S3_ACCESS_KEY="$value" ;;
+      s3_secret_key|secret_key) S3_SECRET_KEY="$value" ;;
+      pubkey)                   PUBKEY="$value" ;;
     esac
   done < "$CONF_FILE"
 
   # Переменные окружения перекрывают файл: удобно для разового запуска и тестов.
-  FTP_HOST="${BACKUP_FTP_HOST:-$FTP_HOST}"
-  FTP_PORT="${BACKUP_FTP_PORT:-${FTP_PORT:-21}}"
-  FTP_DIR="${BACKUP_FTP_DIR:-$FTP_DIR}"
+  S3_BUCKET="${BACKUP_S3_BUCKET:-$S3_BUCKET}"
+  S3_ENDPOINT="${BACKUP_S3_ENDPOINT:-${S3_ENDPOINT:-$S3_ENDPOINT_DEFAULT}}"
+  S3_REGION="${BACKUP_S3_REGION:-${S3_REGION:-$S3_REGION_DEFAULT}}"
+  S3_ACCESS_KEY="${BACKUP_S3_ACCESS_KEY:-$S3_ACCESS_KEY}"
+  S3_SECRET_KEY="${BACKUP_S3_SECRET_KEY:-$S3_SECRET_KEY}"
 
-  [ -n "$FTP_HOST" ] || die "в $CONF_FILE не найдено host="
-  [ -n "$FTP_USER" ] || die "в $CONF_FILE не найдено user="
-  [ -n "$FTP_PASS" ] || die "в $CONF_FILE не найдено pass="
-  # Каталог обязателен: без него файлы лягут в корень чужого хранилища.
-  [ -n "$FTP_DIR" ] || FTP_DIR="/"
+  [ -n "$S3_BUCKET" ]     || die "в $CONF_FILE не найдено s3_bucket="
+  [ -n "$S3_ACCESS_KEY" ] || die "в $CONF_FILE не найдено s3_access_key="
+  [ -n "$S3_SECRET_KEY" ] || die "в $CONF_FILE не найдено s3_secret_key="
+  # Адрес и регион имеют значения по умолчанию (Timeweb Cloud), но подпись их
+  # использует, поэтому пустыми они остаться не могут.
+  [ -n "$S3_ENDPOINT" ]   || S3_ENDPOINT="$S3_ENDPOINT_DEFAULT"
+  [ -n "$S3_REGION" ]     || S3_REGION="$S3_REGION_DEFAULT"
 }
 
 # ------------------------------------------------------------------ encrypt
@@ -315,14 +338,14 @@ read_conf() {
 #
 # ЗАЧЕМ HMAC. AES-CBC сам по себе не аутентифицирует: произвольная порча
 # шифротекста не обнаруживается, а ошибки padding в некоторых реализациях
-# превращаются в padding-oracle. Файлы едут через ОТКРЫТЫЙ FTP, поэтому
-# подмена по дороге — реальный сценарий. HMAC считается ДО расшифровки, так что
-# повреждённый файл отвергается, не доходя до AES.
+# превращаются в padding-oracle. Файлы проходят через сеть и лежат в чужом
+# хранилище, поэтому подмена и порча — реальный сценарий. HMAC считается ДО
+# расшифровки, так что повреждённый файл отвергается, не доходя до AES.
 #
 # WHY HMAC. AES-CBC alone does not authenticate: arbitrary ciphertext damage goes
-# undetected, and padding errors can become a padding oracle. These files cross
-# plain FTP, so in-transit tampering is a real scenario. The tag is verified BEFORE
-# decryption, so a tampered file never reaches AES.
+# undetected, and padding errors can become a padding oracle. These files cross a
+# network and rest in a third-party store, so tampering is a real scenario. The tag
+# is verified BEFORE decryption, so a tampered file never reaches AES.
 #
 # ПОЧЕМУ `-K`/`-iv`, А НЕ `-pass file:`. Вариант с `-pass file:` трактует
 # содержимое файла как ПАРОЛЬ и выводит из него ключ и IV через PBKDF2, добавляя
@@ -404,41 +427,154 @@ encrypt_file() {
   unset AES_HEX MAC_HEX IV_HEX
 }
 
+# ------------------------------------------------------------------ SigV4
+# Отправка идёт на S3 (Timeweb Cloud) по HTTPS, а S3 не принимает запрос без
+# подписи. Подпись AWS Signature Version 4 считается ЗДЕСЬ, локально: awscli на
+# хостах нет, и ставить его ради одной команды незачем. Нужны только curl,
+# openssl и od — всё это уже есть.
+#
+# The upload goes to S3 over HTTPS, and S3 rejects an unsigned request. SigV4 is
+# computed locally with curl + openssl + od: no awscli on the hosts.
+#
+# Схема подписи (ровно как в спецификации AWS):
+#   canonical = METHOD \n CANONICAL_URI \n QUERY \n CANONICAL_HEADERS \n
+#               SIGNED_HEADERS \n SHA256(payload)
+#   string    = AWS4-HMAC-SHA256 \n TIMESTAMP \n SCOPE \n SHA256(canonical)
+#   key       = HMAC(HMAC(HMAC(HMAC("AWS4"+secret, date), region), "s3"),
+#                    "aws4_request")
+#   signature = HMAC(key, string)
+#
+# Подписываются ровно три заголовка: host, x-amz-content-sha256, x-amz-date.
+# Список задан один раз в SIGNED_HEADERS и используется и в canonical request,
+# и в заголовке Authorization — если они разойдутся, S3 вернёт
+# SignatureDoesNotMatch, поэтому это одна переменная, а не два литерала.
+
+# Путь в подписи — PATH-STYLE (без виртуального хоста в имени):
+#   /<bucket>/collect/<host>/<name>-<stamp>.tar.gz.enc
+# Timeweb Cloud отдаёт бакеты по path-style, и подпись обязана совпадать с
+# фактическим путём запроса байт в байт.
+#
+# SigV4 требует, чтобы каждый сегмент пути был URI-кодирован, а `/` — нет. Имена
+# в нашем пути состоят из [A-Za-z0-9._-] (бакет, метка набора, имя хоста,
+# отметка времени), и ни один из этих символов кодирования не требует. Это
+# проверяется, а не предполагается: при появлении неожиданного символа скрипт
+# остановится с внятной ошибкой, а не отправит запрос, который S3 отвергнет.
+
+sha256_hex() {   # $1 = файл; печатает hex
+  openssl dgst -sha256 -binary < "$1" | od -An -v -tx1 | tr -d ' \n'
+}
+
+sha256_hex_text() {  # $1 = строка
+  printf '%s' "$1" | openssl dgst -sha256 -binary | od -An -v -tx1 | tr -d ' \n'
+}
+
+hmac_hex() {     # $1 = hex-ключ, $2 = данные; печатает hex
+  printf '%s' "$2" | openssl dgst -sha256 -mac HMAC \
+      -macopt "hexkey:$1" -binary | od -An -v -tx1 | tr -d ' \n'
+}
+
+hex_text() {     # $1 = строка -> hex
+  printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
+}
+
 # ------------------------------------------------------------------ upload
-# Отправка через curl. FTP, потому что FTPS на этом сервере не работает
-# (PROT P обрывает канал данных) — данные уже зашифрованы, поэтому канал
-# значения не имеет: без приватного ключа содержимое бесполезно.
+# PUT объекта по подписанному запросу. Отдельной зависимости от awscli нет.
 upload_file() {
-  local file="$1" remote="$2"
+  local file="$1" key="$2"
+  local payload_hash canonical_uri canonical_request signed_headers
+  local string_to_sign scope signature authorization amz_date datestamp
+  local k_date k_region k_service k_signing
+  local s3_host="https://$S3_ENDPOINT"
+  local url="$s3_host/$S3_BUCKET/$key"
+
+  # Отметка времени в двух формах: полная для запроса и дата — для области
+  # подписи. Обе берутся из UTC, иначе подпись разъедется с реальными часами.
+  amz_date="$(date -u '+%Y%m%dT%H%M%SZ')"
+  datestamp="${amz_date%%T*}"
+
+  payload_hash="$(sha256_hex "$file")"
+
+  # Пустые или подозрительные символы в пути ломают подпись молча — проверяем.
+  case "$S3_BUCKET$key" in
+    *[!A-Za-z0-9._/-]*)
+      warn "в пути объекта есть символ, требующий URI-кодирования: $S3_BUCKET/$key"
+      warn "подпись не будет совпадать с путём; переименуйте набор или хост"
+      return 1 ;;
+  esac
+
+  canonical_uri="/$S3_BUCKET/$key"
+  signed_headers="host;x-amz-content-sha256;x-amz-date"
+
+  # ВАЖНО: структура ровно по спецификации — после URI идёт ПУСТАЯ строка (это
+  # пустой query string), а канонические заголовки заканчиваются переводом строки,
+  # за которым стоит ещё один — то есть между заголовками и списком подписанных
+  # имён тоже пустая строка. Лишняя или недостающая строка здесь даёт
+  # SignatureDoesNotMatch, поэтому строки выписаны по одной и не собираются
+  # конкатенацией с неочевидным числом переводов.
+  canonical_request="PUT
+$canonical_uri
+
+host:$S3_ENDPOINT
+x-amz-content-sha256:$payload_hash
+x-amz-date:$amz_date
+
+$signed_headers
+$payload_hash"
+
+  scope="$datestamp/$S3_REGION/s3/aws4_request"
+  string_to_sign="AWS4-HMAC-SHA256
+$amz_date
+$scope
+$(sha256_hex_text "$canonical_request")"
+
+  k_date="$(hmac_hex "$(hex_text "AWS4$S3_SECRET_KEY")" "$datestamp")"
+  k_region="$(hmac_hex "$k_date" "$S3_REGION")"
+  k_service="$(hmac_hex "$k_region" "s3")"
+  k_signing="$(hmac_hex "$k_service" "aws4_request")"
+  signature="$(hmac_hex "$k_signing" "$string_to_sign")"
+
+  authorization="AWS4-HMAC-SHA256 Credential=$S3_ACCESS_KEY/$scope, "
+  authorization="$authorization""SignedHeaders=$signed_headers, Signature=$signature"
+
+  # Заголовок Host НЕ передаётся явно: curl выводит его из URL, а ручной Host
+  # рядом с автоматическим даёт дубль. Подпись использует тот же S3_ENDPOINT,
+  # поэтому значения совпадают.
   curl --fail --silent --show-error \
-       --user "$FTP_USER:$FTP_PASS" \
-       --ftp-create-dirs \
-       -T "$file" "ftp://$FTP_HOST:$FTP_PORT$FTP_DIR/$remote" \
+       --request PUT \
+       --upload-file "$file" \
+       --header "x-amz-content-sha256: $payload_hash" \
+       --header "x-amz-date: $amz_date" \
+       --header "Authorization: $authorization" \
+       "$url" >/dev/null \
     || return 1
 }
 
 # ------------------------------------------------------------------ retention
-# Ротация ЗДЕСЬ и НА FTP. Локально — чтобы не забить диск, удалённо — чтобы
-# 25 ГБ не кончились молча.
+# Ротация ЗДЕСЬ — только ЛОКАЛЬНАЯ, чтобы не забить диск стейджинга.
+#
+# УДАЛЁННАЯ РОТАЦИЯ УБРАНА НАМЕРЕННО. Раньше prune_remote() перечисляла каталог
+# хоста по FTP и удаляла старые архивы через DELE. Теперь срок жизни объектов
+# задаётся на стороне хранилища: S3 Object Lock в режиме GOVERNANCE на 7 дней
+# плюс правила Lifecycle. Пользователь IAM, которым ходят хосты, НАМЕРЕННО не
+# имеет s3:DeleteObject — то есть хост физически не может удалить бэкап, даже
+# если его скомпрометируют. Возвращать здесь DELETE значило бы вернуть эту
+# возможность вместе с ней.
+#
+# REMOTE ROTATION IS GONE ON PURPOSE. Retention is now enforced by the store:
+# S3 Object Lock (GOVERNANCE, 7 days) plus lifecycle rules. The IAM user the hosts
+# use deliberately lacks s3:DeleteObject, so a compromised host cannot delete a
+# backup. Reintroducing DELETE here would give that capability back.
 #
 # ШАБЛОН ВКЛЮЧАЕТ ОТМЕТКУ ВРЕМЕНИ. Раньше здесь стоял `${pattern}-*`: короткое имя
 # `wg` совпадало с `wg-configs-20261209T…`, и ротация одного набора удаляла архивы
 # ДРУГОГО. Проверено: `wg` и `wg-configs` — разные наборы, и оба существуют.
-#
-# Полное имя архива — `${NAME}-${STAMP}.tar.gz.enc`, где STAMP это
-# `date -u '+%Y%m%dT%H%M%SZ'`: 8 цифр, `T`, 6 цифр, `Z`. Поэтому шаблон требует
-# ровно эту форму, и `wg-` перестаёт совпадать с `wg-configs-`.
 #
 # THE PATTERN INCLUDES THE TIMESTAMP. It used to be `${pattern}-*`, so a short name
 # like `wg` matched `wg-configs-20261209T…` and rotating one preset deleted another
 # preset's archives. The full name is `${NAME}-${STAMP}.tar.gz.enc` with STAMP from
 # `date -u '+%Y%m%dT%H%M%SZ'`, so requiring that exact shape makes `wg-` stop
 # matching `wg-configs-`.
-#
-# Глоб для `ls` (POSIX, без расширений) и ERE для `grep` заданы рядом, чтобы они не
-# разошлись: оба должны описывать одну и ту же форму имени.
 STAMP_GLOB='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z'
-STAMP_ERE='[0-9]{8}T[0-9]{6}Z'
 
 prune_local() {
   local pattern="$1" keep="$2"
@@ -446,46 +582,6 @@ prune_local() {
   ls -1t "$STAGE"/"${pattern}-${STAMP_GLOB}.tar.gz.enc" 2>/dev/null |
     tail -n "+$((keep + 1))" |
     while read -r old; do rm -f "$old"; warn "удалён локально: $(basename "$old")"; done
-}
-
-prune_remote() {
-  local host="$1" pattern="$2" keep="$3"
-  # Каждый хост пишет в СВОЙ подкаталог ($FTP_DIR/$host/), поэтому перечислять и
-  # удалять нужно именно там. Раньше здесь стоял $FTP_DIR без подкаталога: LIST
-  # возвращал только имена подкаталогов, ни один файл не совпадал с шаблоном, и
-  # ротация молча не удаляла НИЧЕГО — 25 ГБ кончились бы без предупреждения.
-  #
-  # Each host writes into its OWN subdirectory, so listing and deleting must happen
-  # there. Listing the parent returned only directory names, matched no file, and
-  # retention silently deleted nothing.
-  #
-  # LIST через curl: единственный способ перечислить каталог без lftp.
-  local remote_dir="$FTP_DIR/$host"
-  # Двойной слэш при dir=/ («//kdw») FTP принимает и для LIST, и для DELE —
-  # проверено на сервере. Всё же схлопываем его: путь вида «//kdw» выглядит
-  # ошибкой в логе и в чужом FTP-клиенте, а смысла не несёт.
-  case "$remote_dir" in //*) remote_dir="${remote_dir#/}" ;; esac
-
-  curl --silent --user "$FTP_USER:$FTP_PASS" \
-       "ftp://$FTP_HOST:$FTP_PORT$remote_dir/" 2>/dev/null |
-    awk '{print $NF}' | grep -E "^${pattern}-${STAMP_ERE}\.tar\.gz\.enc$" |
-    sort -r | tail -n "+$((keep + 1))" |
-    while read -r old; do
-      # Статус проверяется. Раньше curl был с `>/dev/null 2>&1` без проверки, и
-      # ЛЮБАЯ ошибка удаления всё равно печатала «удалён на FTP» — то есть об
-      # отказе ротации никто бы не узнал, пока диск не кончится.
-      #
-      # The status is checked. Previously the curl call discarded its output and its
-      # exit code, so ANY failed delete still printed "удалён на FTP" — retention
-      # could stop working and report success until the disk filled.
-      if curl --silent --show-error --user "$FTP_USER:$FTP_PASS" \
-              "ftp://$FTP_HOST:$FTP_PORT$remote_dir/" \
-              -Q "DELE $remote_dir/$old" >/dev/null 2>&1; then
-        warn "удалён на FTP: $host/$old"
-      else
-        warn "НЕ УДАЛОСЬ удалить на FTP: $host/$old — проверьте место вручную"
-      fi
-    done
 }
 
 # ------------------------------------------------------------------ main
@@ -611,11 +707,14 @@ if [ "$(head -c 4 "$ENC")" != "VPSB" ]; then
 fi
 
 if [ "$UPLOAD" -eq 1 ]; then
-  REMOTE="${HOST}/${NAME}-${STAMP}.tar.gz.enc"
-  say "Отправляю на ftp://$FTP_HOST$FTP_DIR/$REMOTE"
+  # Ключ объекта: collect/<host>/<name>-<stamp>.tar.gz.enc. Префикс collect/
+  # общий для всех наборов и хостов — по нему же листает fetch_backup.py.
+  REMOTE="${S3_PREFIX}/${HOST}/${NAME}-${STAMP}.tar.gz.enc"
+  say "Отправляю на https://$S3_ENDPOINT/$S3_BUCKET/$REMOTE"
   if upload_file "$ENC" "$REMOTE"; then
     ok "Загружено. Локальную копию можно удалить: rm -f $ENC"
-    prune_remote "$HOST" "$NAME" "$KEEP"
+    # Удалённой ротации нет: срок жизни задаёт S3 (Object Lock + Lifecycle), а
+    # у пользователя IAM нет права s3:DeleteObject — см. раздел retention.
     rm -f "$ENC"
   else
     warn "Загрузка не удалась. Зашифрованный файл оставлен: $ENC"

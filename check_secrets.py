@@ -53,9 +53,19 @@ ALLOWED_FILES = {
 # scanner untouched. The lookbehind `(?<![A-Za-z0-9_])` admits either form while
 # still refusing to fire in the middle of a longer word (`majc:` is not a parameter),
 # and the optional quote on both sides covers `"jc": 3` and `'s1': 12`.
+#
+# THE VALUE MUST LOOK LIKE A PARAMETER. `s[1-4]` is a two-character token that also
+# starts ordinary IAM action names, so a bare `\S+` value flagged the documentation
+# sentence "у ключа нет права `s3:DeleteObject`" as a leaked obfuscation parameter —
+# an ERROR that failed the build. Every real value is one of two shapes: a number or
+# a numeric range (`jc: 6`, `h1: 118845844-503943929`), or a junk packet, which
+# always begins with `<` (`i1: <r 2><b 0x0463646e73>`). Anything else after the
+# colon is prose, not a parameter, so it is left alone: the rule still detects the
+# fingerprint without firing on `s3:GetObject` or `s3:DeleteObject`.
 AWG_PARAM_RE = re.compile(
     r"(?<![A-Za-z0-9_])[\"']?(jc|jmin|jmax|junk|s[1-4]|h[1-4]|i[1-5])[\"']?\s*[:=]\s*"
-    r"(?!\[REDACTED[^\]]*\]|REDACTED\b)\S+",
+    r"(?!\[REDACTED[^\]]*\]|REDACTED\b)"
+    r"(?:\d[\d\s,.-]*|<)",
     re.I | re.M,
 )
 

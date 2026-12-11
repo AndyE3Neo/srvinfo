@@ -9,6 +9,7 @@ Run:  python tools/tests/test_checks.py
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from contextlib import contextmanager
@@ -216,6 +217,18 @@ CLEAN_CASES = [
     ("a word merely ending in jc", "majc: 3\n"),
     ("a longer identifier starting with s1", "total s1x = 3\n"),
     ("jc with no assignment", "the jc value is documented above\n"),
+    # `s3` is both an AmneziaWG parameter name and the S3 service prefix in an IAM
+    # action. A bare `\S+` value made this prose match as a leaked obfuscation
+    # parameter — an ERROR that failed the build on the documentation page that
+    # explains why the hosts' key cannot delete objects. A real parameter value is
+    # a number, a numeric range, or a `<`-prefixed junk packet; anything else is text.
+    ("IAM action mentioning s3",
+     "и lifecycle), а у ключа на хосте нет права `s3:DeleteObject`. Смысл в том,\n"),
+    ("S3 policy action list", "s3:GetObject, s3:PutObject, s3:ListBucket\n"),
+    ("s3 as a service name", "the s3 service in region ru-1\n"),
+    # An empty value is a stripped field, not a fingerprint: `s1 =` with nothing
+    # after it must not fire, or the collector's own placeholder becomes an error.
+    ("parameter with an empty value", "  s1:\n  h2 =\n"),
 ]
 
 for label, content in CLEAN_CASES:
@@ -247,6 +260,172 @@ check("collected audit output contains no secrets", raw_findings, [])
 # The shipped fixtures must be clean too (they are committed).
 fixture_findings = secret_errors([os.path.join(TOOLS, "fixtures")])
 check("committed fixtures contain no secrets", fixture_findings, [])
+
+
+# ================================================== the PUBLISHED README contract
+# `README.public.md` is the file that gets pushed to the public repository as
+# `README.md`. It is the one document an outsider reads first, so two things must
+# hold that no other test covers: it must describe the CURRENT transport, and it
+# must not carry the owner's fleet.
+#
+# BOTH FAILURES ARE REAL. The published README spent a release documenting plain
+# FTP with `host=`/`port=`/`user=`/`pass=` after the tooling moved to S3, and it
+# invoked `tools/fetch_backup.py` — a path that does not exist in the published
+# repo, which is flat. Neither was caught by any test, because nothing checked the
+# README against the tools.
+# The file must be found in BOTH layouts this suite runs in, because publishing
+# moves it and this test files itself. Locally the source copy is
+# `<root>/README.public.md` next to `tools/`; in the published repo the SAME content
+# IS `<root>/README.md` and there is no `tools/` directory at all, so the path above
+# resolves one level too high. Resolving the name instead of assuming the layout is
+# what makes the guard work on the very repo it protects — the first version of this
+# block crashed with FileNotFoundError on `C:/DSH/README.public.md` when the tests
+# were run from a flat tree.
+def _find_public_readme():
+    for candidate in (
+        os.path.join(project_root, "README.public.md"),   # working copy
+        os.path.join(TOOLS, "README.md"),                 # published copy
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+PUBLIC_README = _find_public_readme()
+_PUBLISHED_LAYOUT = PUBLIC_README == os.path.join(TOOLS, "README.md")
+
+check_true("a publishable README exists",
+           PUBLIC_README is not None)
+_public = ""
+if PUBLIC_README:
+    with open(PUBLIC_README, encoding="utf-8") as _handle:
+        _public = _handle.read()
+
+check_true("the publishable README has substance", len(_public) > 1000)
+
+# --- it documents the transport the tools actually use
+for _key in ("s3_bucket", "s3_endpoint", "s3_region", "s3_access_key", "s3_secret_key"):
+    check_true(f"the public README documents {_key}=", _key + "=" in _public)
+check_true("the public README names the SigV4 algorithm",
+           "Signature Version 4" in _public)
+check_true("the public README says no awscli is needed", "awscli" in _public)
+check_true("the public README explains that remote retention is server-side",
+           "Object Lock" in _public and "DeleteObject" in _public)
+
+# --- and does NOT still describe the retired FTP setup
+check_true("the public README has no FTP conf keys",
+           not re.search(r"(?m)^\s*(host|port|user|pass)=", _public))
+check_true("the public README does not promise FTP anywhere",
+           not re.search(r"\bFTP\b", _public))
+check_true("the public README does not point at tools/ (the repo is flat)",
+           "tools/" not in _public)
+
+# --- invocations match the flat layout: `python fetch_backup.py`, not `tools/...`
+_fenced = re.findall(r"```bash\n(.*?)```", _public, re.S)
+_invocations = [line.strip() for block in _fenced for line in block.splitlines()
+                if line.strip().startswith("python ")]
+check_true("the public README shows at least one python invocation",
+           len(_invocations) >= 3)
+for _line in _invocations:
+    check_true(f"invocation uses the flat layout: {_line}",
+               _line.startswith("python ") and not _line.startswith("python tools/"))
+
+# --- no fleet identity. THESE PATTERNS MUST NOT CONTAIN THE VALUES THEY GUARD
+# AGAINST. The first version embedded the owner's account name, the retired FTP
+# password, the owner's domain and the owner's address — as regex literals, in a
+# file that is published. The guard had become the leak it exists to prevent, and
+# it took a separate pre-publish scan to notice. Every pattern below is a SHAPE: it
+# matches the class of value, never a particular one, so it can be published safely
+# and still fails on a real hostname, account, address or UUID.
+_HOST_SHAPE = re.compile(r"\bvds\d{5,}\b")
+_ACCOUNT_SHAPE = re.compile(r"\buser\d{6,}\b")
+# Any address other than loopback. `127.0.0.1` is how the local viewer is reached,
+# so it is documentation, not identity; a routable address never is.
+_IPV4_SHAPE = re.compile(r"\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b")
+_UUID_SHAPE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                         r"[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+# A Windows home path. The backslashes are written for a RAW string: `\\` in the
+# pattern is one literal backslash. The first version used `\\\\`, which matches TWO
+# backslashes and therefore never matched the real thing — a mutation that pasted
+# `C:\Users\dm\work` into the document was not caught. Both separators are checked
+# because a path copied out of a terminal may use either.
+_WIN_HOME_SHAPE = re.compile(r"[A-Za-z]:\\Users\\|[A-Za-z]:/Users/")
+# Host suffixes here are public service domains, not the owner's. Anything ending in
+# one of them that is not an allowlisted public endpoint is reported. `.sh` is NOT a
+# domain suffix: `collect.sh` and `secure_backup.sh` are script names this document
+# has to mention, and the first version of this rule reported them as private
+# domains.
+_DOMAIN_SHAPE = re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.(?:ru|de|net|org|io|ai|dev)\b",
+                           re.I)
+_PUBLIC_ENDPOINTS = {"s3.twcstorage.ru", "twcstorage.ru", "github.com",
+                     "raw.githubusercontent.com", "127.0.0.1", "localhost"}
+
+check_true("the public README names no fleet hostname",
+           not _HOST_SHAPE.search(_public))
+check_true("the public README names no provider account",
+           not _ACCOUNT_SHAPE.search(_public))
+check_true("the public README carries no IP address",
+           not _IPV4_SHAPE.search(_public))
+check_true("the public README carries no bucket UUID",
+           not _UUID_SHAPE.search(_public))
+check_true("the public README carries no Windows home path",
+           not _WIN_HOME_SHAPE.search(_public))
+_domains = {m.group(0).lower() for m in _DOMAIN_SHAPE.finditer(_public)}
+_strangers = sorted(d for d in _domains if d not in _PUBLIC_ENDPOINTS)
+check(f"the public README names no private domain (found {_strangers[:3]})",
+      _strangers, [])
+# DELIBERATELY NOT CHECKED HERE: the retired FTP password, and the owner's exact
+# address. Both have no SHAPE — they are single fixed strings — so the only way to
+# match them is to write them down, and writing them down in a published file is the
+# leak. That check belongs at publish time, where the literal can live in a
+# gitignored scanner instead; see the pre-publish gate that runs over the exact file
+# set being pushed. The shapes above cover everything a future edit could paste in
+# by accident, which is what a committed test can honestly do.
+# The placeholders must be visibly placeholders, not plausible real values.
+for _placeholder in ("<bucket-id>", "<access-key>", "<secret-key>"):
+    check_true(f"the public README uses the placeholder {_placeholder}",
+               _placeholder in _public)
+
+# The recipe body is shell. It cannot be executed here (no usable bash on Windows),
+# so the quote structure is checked statically — the same class of error that once
+# broke collect.sh with a stray apostrophe inside a single-quoted awk program.
+_recipe = re.search(r"```bash\n(cd /tmp.*?)```", _public, re.S)
+check_true("the public README carries the one-command recipe", _recipe is not None)
+if _recipe:
+    _body = _recipe.group(1)
+    check_true("the recipe sets umask 077", "umask 077" in _body)
+    check_true("the recipe has an even number of single quotes",
+               _body.count("'") % 2 == 0)
+    check_true("the recipe stages before replacing", "mktemp -d" in _body)
+    check_true("the recipe validates with bash -n", "bash -n" in _body)
+    # The ordering rule is "delete the plaintext ONLY after a successful upload".
+    # Keying on the string `secure_backup.sh` was WRONG: that name first appears in
+    # the download loop at the top of the recipe, so the comparison held no matter
+    # where the removal sat — a mutation that deleted the capture before uploading
+    # still passed. Anchor on the upload CALL (`--name collect`) and the removal
+    # (`rm -f`), both of which occur exactly once.
+    _upload_at = _body.find("--name collect")
+    _remove_at = _body.find('rm -f')
+    check_true("the recipe invokes the uploader with --name collect", _upload_at >= 0)
+    check_true("the recipe removes the plaintext", _remove_at >= 0)
+    if _upload_at >= 0 and _remove_at >= 0:
+        check_true("the recipe removes the plaintext only after the upload",
+                   _upload_at < _remove_at)
+        # And the removal must be inside the success branch: the `then` that
+        # follows the upload, not a bare statement before it.
+        _then_at = _body.find("then", _upload_at)
+        check_true("the removal sits in the success branch of the upload",
+                   0 <= _then_at < _remove_at)
+
+# The published README must stay publishable on its own: no OTHER copy of it may
+# silently become the source. Point the reader at the tool instead of drifting.
+# Only meaningful in the working copy — in the published repo this document IS the
+# README, so there is nothing to point at.
+if not _PUBLISHED_LAYOUT:
+    _project_readme = os.path.join(project_root, "README.md")
+    check_true("the project README points at the publishable copy",
+               os.path.isfile(_project_readme)
+               and "README.public.md" in open(_project_readme, encoding="utf-8").read())
 
 # A WireGuard public key IS expected to be warned about (base64), and that is fine:
 # assert the scanner distinguishes it from a private key rather than staying silent.

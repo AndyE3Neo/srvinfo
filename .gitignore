@@ -1,0 +1,62 @@
+# Files that must never be committed.
+# The collector redacts by default, but redaction is best-effort — keep raw output out.
+
+# Raw, unredacted audit output
+audit-raw/raw/*.raw
+audit-raw/**/*.raw
+*.raw
+
+# Anything that looks like key material
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.kdbx
+
+# The PUBLIC backup key MUST be committed: it is what the hosts encrypt with, and
+# it cannot decrypt anything. `*.pem` above would otherwise exclude it, and the
+# hosts would then have no key to fetch. The private key stays ignored — the
+# directory is not ignored wholesale, or the `!` below could not reach inside it.
+#
+# Two names on purpose: this working copy keeps the key at
+# `backup-keys/backup-public.pem`, the published repository is flat and keeps it at
+# the root. Without the second line a fresh clone of the published repo would treat
+# its own public key as ignorable, and the next contributor's `git add .` would
+# quietly drop it.
+backup-keys/*
+!backup-keys/backup-public.pem
+!backup-public.pem
+
+# Environment and configuration carrying credentials
+.env
+.env.*
+*.env
+!.env.example
+
+# Store credentials. `/etc/vps-backup.conf` holds the S3 access and secret keys;
+# `~/.vps-backup.conf` is the operator's copy of the same. Neither may be committed,
+# and a `*.conf` caught by accident would be a full credential leak, not a hint.
+*.conf
+
+# Encrypted archives and anything decrypted from them. The plaintext is WireGuard
+# private keys and .env files; the ciphertext is still a copy of the host's secrets
+# and has no business in a public repository.
+*.enc
+backup-downloads/
+
+# Local editor / OS noise
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Test scratch space
+tools/tests/.scratch/
+tools/tests/.scratch-build/
+tools/tests/.scratch-bash/
+.scratch-*

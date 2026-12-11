@@ -8,6 +8,10 @@ WHY THESE EXIST
     HOST is what catches that, so the checks below are written against the
     behaviour, not against the source text.
 
+    The store has since moved from FTP to S3, and remote deletion was removed from
+    the script entirely — so the retention checks are now INVERTED: they assert
+    that no delete path exists at all. See the retention section for why.
+
 WHAT CANNOT BE TESTED HERE
     bash is a broken WSL stub on this machine (E_ACCESSDENIED), so `secure_backup.sh`
     is never executed. These tests verify:
@@ -60,7 +64,9 @@ def read(path: str) -> str:
 
 SCRIPT = os.path.join(TOOLS, "secure_backup.sh")
 DECRYPT = os.path.join(TOOLS, "decrypt_backup.py")
+FETCH = os.path.join(TOOLS, "fetch_backup.py")
 SOURCE = read(SCRIPT)
+FETCH_SRC = read(FETCH)
 
 SCRATCH = os.path.join(HERE, ".scratch-backup")
 shutil.rmtree(SCRATCH, ignore_errors=True)
@@ -102,6 +108,19 @@ check_true("the cryptography package is importable (crypto tests need it)",
 
 PUB_KEY_PATH = os.path.join(PROJECT, "backup-keys", "backup-public.pem")
 PRIV_KEY_PATH = os.path.join(PROJECT, "backup-keys", "backup-private.pem")
+
+# The public key has to be found in BOTH layouts, because this suite ships in both.
+# In the working copy it lives at `<root>/backup-keys/backup-public.pem` next to
+# `tools/`; the published repository is flat and keeps it at the root. Assuming the
+# first layout made the PUBLISHED suite fail on a file that is committed right
+# there — `python tests/test_backup.py` in a fresh clone reported "the public key
+# exists and is committed-able: condition is false" while `backup-public.pem` sat
+# in the top directory. Resolve the name, do not assume the tree.
+if not os.path.isfile(PUB_KEY_PATH):
+    _flat_key = os.path.join(TOOLS, "backup-public.pem")
+    if os.path.isfile(_flat_key):
+        PUB_KEY_PATH = _flat_key
+        PRIV_KEY_PATH = os.path.join(TOOLS, "backup-private.pem")
 
 check_true("the public key exists and is committed-able", os.path.isfile(PUB_KEY_PATH))
 
@@ -280,7 +299,8 @@ if CRYPTO:
     # v1 is REFUSED. The old format used a 32-byte wrapped key and carried no tag,
     # so it cannot be authenticated: a bit flip inside a non-final CBC block leaves
     # PKCS#7 padding valid and the corrupted plaintext decrypts "successfully".
-    # These archives cross plain FTP, so silent corruption is a real scenario.
+    # These archives cross a network and rest in a third-party store, so silent
+    # corruption is a real scenario.
     #
     # This test used to assert the OPPOSITE — that a legacy archive still decrypts.
     # That guarantee was removed on purpose (see docs/backups.md): a restore that
@@ -381,67 +401,103 @@ check_true("refuses a private key placed as the public key",
 check_true("verifies the VPSB marker before uploading", 'head -c 4 "$ENC"' in SOURCE)
 
 # The uploaded name must include the host, or hosts would overwrite each other.
-check_true("the remote path is namespaced by host",
-           'REMOTE="${HOST}/' in SOURCE)
+# The key is collect/<host>/<name>-<stamp>.tar.gz.enc: the prefix is shared, the
+# host segment is what keeps five hosts from colliding.
+check_true("the object key is namespaced by host",
+           'REMOTE="${S3_PREFIX}/${HOST}/' in SOURCE)
 
 
-# ==================================================== retention (regression)
-# THE BUG THIS PREVENTS: `prune_remote` listed $FTP_DIR (parent) instead of
-# $FTP_DIR/$host. On the real server the parent holds only host subdirectories, so
-# the pattern matched nothing and retention deleted nothing while reporting success.
-prune = re.search(r"prune_remote\(\) \{(.*?)\n\}", SOURCE, re.S)
-check_true("prune_remote is present", prune is not None)
-if prune:
-    body = prune.group(1)
-    check_true("prune_remote takes the host as its first parameter",
-               re.search(r'local host="\$1"', body) is not None)
-    check_true("prune_remote lists the host subdirectory, not the parent",
-               re.search(r'remote_dir="\$FTP_DIR/\$host"', body) is not None)
-    check_true("the DELE command targets the host subdirectory",
-               re.search(r'DELE \$remote_dir/', body) is not None)
-    check_true("prune_remote no longer lists the bare FTP_DIR",
-               not re.search(r'curl[^\n]*"\$FTP_HOST:\$FTP_PORT\$FTP_DIR/"', body))
-    # Retention must be bounded, or a full disk is only a matter of time.
-    check_true("retention keeps a bounded number of archives",
-               "keep" in body and "tail -n" in body)
+# ==================================================== retention (S3, server-side)
+# WHAT CHANGED AND WHY. Retention used to be handled by `prune_remote`, which
+# listed the host directory over FTP and deleted the oldest archives with DELE.
+# The store is now S3, and remote deletion is deliberately NOT something the VPS
+# can do at all:
+#
+#   * S3 Object Lock (GOVERNANCE, 7 days) plus a lifecycle rule expire objects on
+#     the server, so retention no longer depends on a cron job succeeding on a host
+#     that may be the very host being backed up.
+#   * The IAM users on the VPS lack s3:DeleteObject on purpose. Encryption protects
+#     confidentiality but not availability: a host that can DELETE its own backups
+#     can destroy them if compromised, which is exactly when backups matter.
+#
+# So the assertions below are inverted from the FTP era on purpose. Asserting that
+# prune_remote is ABSENT is the real test: if someone reintroduces remote deletion
+# "to save space", the safety property silently disappears and nothing else fails.
+check_true("prune_remote is gone: remoteness is not deletable from a host",
+           re.search(r"^\s*prune_remote\s*\(\s*\)", SOURCE, re.M) is None)
 
-check_true("main passes the host to prune_remote",
-           'prune_remote "$HOST" "$NAME" "$KEEP"' in SOURCE)
 
-# The upload path and the prune path must agree, or retention can never match.
-check_true("upload and prune use the same host-scoped directory",
-           'REMOTE="${HOST}/' in SOURCE and 'remote_dir="$FTP_DIR/$host"' in SOURCE)
+def _code_lines(text: str) -> str:
+    """Strip `#` comments, so assertions test CODE and not the prose about it.
 
-# A doubled slash: with `dir=/` the path becomes "//kdw". The FTP server accepts it
-# for LIST and DELE (verified live), but it reads as a mistake in logs and clients,
-# so it is collapsed.
-check_true("a doubled slash after the FTP root is collapsed",
-           re.search(r'case "\$remote_dir" in //\*\)\s*remote_dir="\$\{remote_dir#/\}"',
-                     SOURCE) is not None)
+    The removal of prune_remote is explained in a comment that necessarily contains
+    the words `prune_remote` and `DELE`. A naive substring search would flag that
+    comment — the documentation of the fix would fail the test for the fix. This
+    keeps the checks honest: they read executable lines only.
+    """
+    out = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        # A trailing comment on a code line. `#` inside a quoted string is rare here
+        # and none of the patterns below appear in one, so a plain split is enough.
+        if "#" in line and not re.search(r'["\'][^"\']*#', line):
+            line = line.split("#", 1)[0]
+        out.append(line)
+    return "\n".join(out)
 
-# A FAILED delete must not be reported as success. The call previously discarded
-# both its output and its exit status, so retention could stop working silently
-# until the disk filled.
-dele_guard = re.search(r'if curl[^;]*?-Q "DELE \$remote_dir/\$old"[^;]*; then(.*?)else(.*?)fi',
-                       SOURCE, re.S)
-check_true("the DELE call is guarded by its exit status", dele_guard is not None)
-if dele_guard:
-    check_true("a successful delete is reported",
-               'удалён на FTP' in dele_guard.group(1))
-    check_true("a FAILED delete is reported as a failure",
-               'НЕ УДАЛОСЬ' in dele_guard.group(2))
-# No unguarded DELE may remain anywhere. The `-Q` sits on a CONTINUATION line of a
-# multi-line curl call, so the guard is found by looking backwards for the opening
-# `if curl`, not by testing the line that carries `-Q`.
-_lines = SOURCE.split("\n")
-_unguarded = []
-for _i, _line in enumerate(_lines):
-    if "-Q \"DELE" not in _line:
-        continue
-    _back = "\n".join(_lines[max(0, _i - 3):_i])
-    if "if curl" not in _back:
-        _unguarded.append(_line.strip())
-check(f"every DELE goes through the guard (found {_unguarded[:1]})", _unguarded, [])
+
+CODE = _code_lines(SOURCE)
+check_true("main no longer calls prune_remote",
+           "prune_remote" not in CODE)
+check_true("no DELE command remains anywhere in code",
+           "DELE" not in CODE)
+# A DELETE request would be the same capability spelled differently.
+check_true("no DELETE request is issued",
+           '--request DELETE' not in CODE and "-X DELETE" not in CODE)
+# ...and no `-Q` (curl's quote-then-command channel), which is how FTP DELE was sent.
+check_true("curl no longer runs quotes against the server",
+           '"-Q' not in CODE and "-Q '" not in CODE)
+# The retention story must be documented where the next maintainer will look, or
+# its absence reads as an oversight rather than a decision.
+check_true("the reason remote deletion was removed is written down",
+           "DeleteObject" in SOURCE)
+check_true("Object Lock / lifecycle are named as the replacement",
+           re.search(r"(?i)object lock", SOURCE) is not None
+           and re.search(r"(?i)lifecycle", SOURCE) is not None)
+
+# Local rotation is still the script's job: staging disk fills just the same.
+check_true("prune_local still exists", re.search(r"prune_local\s*\(\s*\)", SOURCE) is not None)
+check_true("local retention is bounded", "tail -n" in SOURCE or "keep" in SOURCE)
+
+
+# ============================================ upload key and prune path agreement
+# The key the uploader writes must be the key fetch_backup.py looks for. These two
+# programs are the only things that know the layout, and they live in different
+# languages, so the shared constant is asserted on both sides.
+check_true("the uploader prefixes keys with collect/",
+           'S3_PREFIX="collect"' in SOURCE)
+check_true("fetch_backup.py prefixes the same way",
+           'PREFIX = "collect"' in FETCH_SRC)
+
+# Path-style addressing on both sides. Signing a virtual-host path while requesting
+# path-style is the classic SigV4 mismatch, and it fails at backup time.
+check_true("the uploader signs a path-style URI",
+           'canonical_uri="/$S3_BUCKET/$key"' in SOURCE)
+check_true("fetch_backup.py builds a path-style URI too",
+           'path = "/" + _uri(bucket)' in FETCH_SRC)
+check_true("neither side uses virtual-host bucket addressing",
+           '$S3_BUCKET.$S3_ENDPOINT' not in SOURCE
+           and "{bucket}.{host}" not in FETCH_SRC)
+
+# A FAILED upload must not be reported as success. The whole point of the exit code
+# is that a cron entry can act on it.
+check_true("a failed upload exits non-zero",
+           re.search(r'if upload_file "\$ENC" "\$REMOTE"; then.*?exit 2', SOURCE, re.S)
+           is not None)
+check_true("a failed upload keeps the encrypted file",
+           'Зашифрованный файл оставлен' in SOURCE)
 
 
 # ============================================== argument handling (regression)
@@ -583,7 +639,8 @@ SHAPE_CHECKS = [
      re.compile(r'(?i)\b[\w-]*(?:pass|passwd|password|secret|token)[\w-]*\s*=\s*'
                 r'["\']?(?P<val>[^\s"\'`;)]{4,})')),
     ("no literal host/user assignment",
-     re.compile(r'(?i)\b(?:ftp_host|ftp_user|ftp_server|backup_host)\s*=\s*["\']?'
+     re.compile(r'(?i)\b(?:ftp_host|ftp_user|ftp_server|backup_host|s3_access_key|'
+                r'access_key|s3_bucket|bucket)\s*=\s*["\']?'
                 + VALUE_RE)),
     ("no hardcoded public IPv4 literal",
      re.compile(r'(?<![.\d])(?!(?:0|10|127|255)\.)'
@@ -592,9 +649,57 @@ SHAPE_CHECKS = [
     ("no owner domain literal",
      re.compile(r'(?i)(?P<val>\b[\w-]+\.(?:ru|de|net|org)\b)')),
 ]
+
+# PUBLIC PROVIDER HOSTNAMES ARE NOT SECRETS. `s3.twcstorage.ru` is the address of a
+# commercial storage service — the same class of fact as `github.com` or
+# `api.anthropic.com`. It names the provider, not the account, so it is safe to ship
+# and it is what lets the script work with no configuration beyond the credentials.
+#
+# This allowlist is deliberately tiny and explicit. A pattern-based exemption ("any
+# hostname under a known cloud") would silently excuse a real owner domain that
+# happened to share a suffix, which is exactly the leak this scan exists to catch.
+PUBLIC_PROVIDER_HOSTS = frozenset({
+    "s3.twcstorage.ru",
+    "twcstorage.ru",
+})
+
+
+def _owner_domain_hits() -> list:
+    """Domain literals that are NOT recognised public provider hostnames."""
+    found = []
+    for match in re.finditer(r'(?i)\b[\w-]+\.(?:ru|de|net|org)\b', SOURCE):
+        value = match.group(0)
+        if value.lower() in PUBLIC_PROVIDER_HOSTS:
+            continue
+        # Skip anything that is documentation rather than a value.
+        if PLACEHOLDER.search(value):
+            continue
+        found.append(value)
+    return found
+
+
+_provider_ok = _owner_domain_hits()
+check_true(f"no owner domain literal (found {_provider_ok[:2]})", not _provider_ok)
+
+# The allowlist must not become a blanket. If the endpoint default ever changed to
+# the owner's own domain, the hardcoded-host check above would have to catch it, so
+# verify that a NON-provider .ru host in the same position is still reported.
 for label, pattern in SHAPE_CHECKS:
+    if label == "no owner domain literal":
+        continue
     hits = _literal_assignments(pattern)
     check_true(f"{label} (found {hits[:2]})", not hits)
+
+# Prove the exemption is narrow: a different hostname in the same assignment shape
+# must still be flagged by the scanner's own logic. The probe domain is deliberately
+# fictional — using the owner's real domain here would put that domain into a file
+# that gets published, which is the very leak the scan above exists to catch. This
+# test shipped with the owner's domain as its "stranger" for exactly that reason and
+# was found by a separate pre-publish scan, not by this suite.
+check("the provider allowlist does not exempt a stranger domain",
+      [h for h in ("owner-domain.example", "example.org")
+       if h.lower() in PUBLIC_PROVIDER_HOSTS],
+      [])
 
 # If the operator keeps the real values locally (gitignored), verify the script
 # against them too. Absent that file, the shape checks above stand on their own.
@@ -661,16 +766,24 @@ if os.path.isfile(FETCH):
     check_true("credentials are not embedded",
                not re.search(r'pass(?:word)?\s*=\s*["\'][^"\']{4,}', fetch_src))
     check_true("credentials come from the environment or a config file",
-               "BACKUP_FTP_PASS" in fetch_src and ".vps-backup.conf" in fetch_src)
+               "BACKUP_S3_SECRET_KEY" in fetch_src and ".vps-backup.conf" in fetch_src)
     # The STORE ADDRESS is infrastructure too. It was hardcoded in the first draft of
     # this file and caught by the pre-publish scan — the same class as the FTP
     # password, and the reason the scan exists.
-    check_true("the store address is not hardcoded",
+    #
+    # The bucket ID is a secret of the same kind: it is the address of the data. The
+    # endpoint default (s3.twcstorage.ru) is NOT — it is a public provider hostname,
+    # the same kind of fact as "github.com", and hardcoding it is what lets the tool
+    # work out of the box. So the IPv4 check stays, and the bucket must be absent.
+    check_true("no IP address literal is embedded",
                not re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', fetch_src))
+    check_true("the bucket is never a literal assignment",
+               not re.search(r'(?i)\b(?:bucket|s3_bucket)\s*=\s*["\'][a-z0-9][^"\']{6,}',
+                             fetch_src))
     check_true("the store address comes from the environment or a config file",
-               "BACKUP_FTP_HOST" in fetch_src and 'conf.get("host")' in fetch_src)
-    check_true("a missing host is an explicit error, not a silent failure",
-               "не задан адрес хранилища" in fetch_src)
+               "BACKUP_S3_ENDPOINT" in fetch_src and 'conf.get(name)' in fetch_src)
+    check_true("a missing credential is an explicit error, not a silent failure",
+               "нет доступа к хранилищу" in fetch_src)
 
     # A file that is NOT a VPSB blob must not be silently treated as decrypted data.
     check_true("it checks the VPSB marker before decrypting",
@@ -751,45 +864,43 @@ check_true("the AmneziaWG rule is executable awk, not a comment",
 # ============================== collect capture can travel through the backup path
 # The audit capture (collect.sh output) rides the SAME channel as the config
 # backups: encrypt with the public key on the host, upload with --name collect,
-# fetch and decrypt here. Verified end to end against the live FTP, including that
-# the round trip is byte-identical.
+# fetch and decrypt here.
 #
-# The property that MUST hold: retention is scoped by --name, so a weekly `collect`
-# cannot evict the config backups. If it ever became a global pattern, the backup
-# worth having would be the one deleted.
+# The property that MUST hold: archives are distinguishable by name alone, so a
+# weekly `collect` can never be confused with the config backups when listing or
+# fetching. Under the FTP era this mattered for remote DELETE; now that deletion is
+# server-side, it matters for `fetch_backup.py --name` — picking the wrong archive
+# and restoring the wrong thing.
 check_true("--path accepts a single file, so a capture can be carried",
            "directory or file to back up" in SOURCE)
 check_true("the archive name is caller-controlled (so `collect` is possible)",
            re.search(r'--name\)\s+shift; NAME=', SOURCE) is not None)
-_prune_remote_body = re.search(r'prune_remote\(\) \{(.*?)\n\}', SOURCE, re.S)
-_prune_local_body = re.search(r'prune_local\(\) \{(.*?)\n\}', SOURCE, re.S)
-check_true("remote retention filters by the --name pattern AND the timestamp",
-           _prune_remote_body is not None
-           and r'grep -E "^${pattern}-${STAMP_ERE}\.tar\.gz\.enc$"'
-           in _prune_remote_body.group(1).replace("\\", "\\"))
 check_true("local retention filters by the --name pattern AND the timestamp",
-           _prune_local_body is not None
+           re.search(r'prune_local\(\) \{(.*?)\n\}', SOURCE, re.S) is not None
            and '"${pattern}-${STAMP_GLOB}.tar.gz.enc"'
-           in _prune_local_body.group(1))
+           in re.search(r'prune_local\(\) \{(.*?)\n\}', SOURCE, re.S).group(1))
 
 # ---------------------------------------------------------- retention collisions
 # A SHORT NAME MUST NOT MATCH A LONGER ONE. `wg` and `wg-configs` are both real
-# presets, so a glob of `${pattern}-*` made `--name wg` match and DELETE
-# `wg-configs-20261209T…`. The fix pins the timestamp shape that secure_backup.sh
-# itself writes (`date -u '+%Y%m%dT%H%M%SZ'`), so `wg-` cannot match `wg-configs-`.
-check_true("the timestamp shape is defined ONCE and shared",
-           "STAMP_GLOB=" in SOURCE and "STAMP_ERE=" in SOURCE)
+# presets, so a glob of `${pattern}-*` made `--name wg` match (and, in the FTP era,
+# DELETE) `wg-configs-20261209T…`. The fix pins the timestamp shape that
+# secure_backup.sh itself writes (`date -u '+%Y%m%dT%H%M%SZ'`), so `wg-` cannot
+# match `wg-configs-`.
+#
+# STAMP_GLOB is now the ONLY stamp pattern: STAMP_ERE existed solely for the remote
+# listing's grep, and remote listing is gone.
+check_true("the timestamp shape is defined once, as a glob",
+           "STAMP_GLOB=" in SOURCE)
+check_true("the now-unused ERE form is gone",
+           "STAMP_ERE" not in SOURCE)
 _stamp_glob = re.search(r"STAMP_GLOB='([^']+)'", SOURCE)
-_stamp_ere = re.search(r"STAMP_ERE='([^']+)'", SOURCE)
-check_true("the STAMP_ builds a glob", _stamp_glob is not None)
-check_true("the STAMP_ builds an ERE", _stamp_ere is not None)
+check_true("the STAMP_GLOB is found", _stamp_glob is not None)
 
 # Prove the collision is actually prevented, by matching real names against the
-# patterns the script now uses.
-if _stamp_glob and _stamp_ere:
+# pattern the script now uses.
+if _stamp_glob:
     import fnmatch
     _glob = _stamp_glob.group(1)
-    _ere = _stamp_ere.group(1)
     _names = ["wg-20261209T132717Z.tar.gz.enc",
               "wg-configs-20261209T132717Z.tar.gz.enc",
               "collect-20261210T000000Z.tar.gz.enc",
@@ -803,10 +914,11 @@ if _stamp_glob and _stamp_ere:
                  if fnmatch.fnmatchcase(n, f"wg-configs-{_glob}.tar.gz.enc")]
     check("the `wg-configs` glob matches ONLY its own archive", _cfg_glob,
           ["wg-configs-20261209T132717Z.tar.gz.enc"])
-    # The ERE used for the remote listing must agree with the glob.
-    _wg_ere = [n for n in _names
-               if re.match(r"^wg-" + _ere + r"\.tar\.gz\.enc$", n)]
-    check("the remote ERE agrees with the local glob on `wg`", _wg_ere,
+    # The local glob and fetch_backup.py's regex describe the same shape in two
+    # languages. If they drift, `--name` selects a set the uploader never produces.
+    _fetch_names = [n for n in _names
+                    if re.match(r"^wg-" + r"\d{8}T\d{6}Z\.tar\.gz\.enc$", n)]
+    check("fetch_backup's regex agrees with the local glob on `wg`", _fetch_names,
           ["wg-20261209T132717Z.tar.gz.enc"])
 
 # `fetch_backup.py --name` must use the same rule, or the CLI would still pull

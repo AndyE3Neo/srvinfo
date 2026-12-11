@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""fetch_backup.py — забрать файлы с FTP-хранилища и расшифровать их.
+"""fetch_backup.py — забрать бэкапы из S3 и расшифровать их.
 
 ЗАЧЕМ / WHY
     secure_backup.sh умеет только ОТПРАВЛЯТЬ. Обратной половины не было: чтобы
-    получить файл, приходилось вручную вспоминать curl-команды. Скрипт закрывает
-    эту дыру — он перечисляет хранилище, скачивает нужное и, если файл
-    зашифрован, расшифровывает его приватным ключом.
+    получить файл, приходилось вручную собирать запрос. Скрипт перечисляет
+    хранилище, скачивает нужное и, если файл зашифрован, расшифровывает его
+    приватным ключом.
 
     secure_backup.sh only UPLOADS. This is the other half: list the store, fetch
     what you need, and decrypt it with the private key.
+
+    Хранилище — S3 по HTTPS (Timeweb Cloud, region ru-1), адресация path-style.
+    Подпись — AWS Signature Version 4. Только стандартная библиотека: boto3 не
+    нужен, поэтому скрипт работает на любой машине без установки пакетов. Один
+    путь исполнения вместо двух — нечему расходиться.
+
+    The store is S3 over HTTPS, path-style addressing, signed with AWS Signature
+    Version 4. Standard library only: no boto3, one code path.
 
 ГДЕ ЗАПУСКАТЬ / WHERE
     Только на машине оператора: здесь лежит приватный ключ. На хостах его нет,
@@ -27,35 +35,119 @@
     HOST is the host directory inside the store. The examples are deliberately
     generic: this file is published, so no real host names appear in it.
 
-Пароль FTP берётся из переменной окружения BACKUP_FTP_PASS или из файла
-~/.vps-backup.conf, чтобы не попадать в историю команд.
+НАСТРОЙКА / CONFIGURATION
+    Ключи берутся из ~/.vps-backup.conf (или /etc/vps-backup.conf для серверной
+    половины), переменные окружения сильнее файла:
+
+        bucket=<bucket-id>          или BACKUP_S3_BUCKET
+        endpoint=s3.twcstorage.ru   или BACKUP_S3_ENDPOINT
+        region=ru-1                 или BACKUP_S3_REGION
+        access_key=<access-key>     или BACKUP_S3_ACCESS_KEY
+        secret_key=<secret-key>     или BACKUP_S3_SECRET_KEY
+
+    Ничего из этого не зашито в файл: он публикуется.
 """
 from __future__ import annotations
 
 import argparse
-import ftplib
+import datetime
+import hashlib
+import hmac
 import io
 import os
 import re
 import sys
 import tarfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
-# Адрес хранилища НЕ зашит: файл лежит в публичном репозитории. Он берётся из
-# переменной окружения или из ~/.vps-backup.conf.
-# The store address is NOT hardcoded: this file is published. It comes from the
-# environment or from ~/.vps-backup.conf.
-DEFAULT_HOST = os.environ.get("BACKUP_FTP_HOST", "")
-DEFAULT_USER = os.environ.get("BACKUP_FTP_USER", "")
-DEFAULT_DIR = os.environ.get("BACKUP_FTP_DIR", "/")
+DEFAULT_ENDPOINT = "s3.twcstorage.ru"
+DEFAULT_REGION = "ru-1"
+# Префикс, под которым secure_backup.sh кладёт объекты: collect/<host>/<файл>.
+# Он же срезается при показе, чтобы --host-dir HOST совпадал с прежним видом
+# путей (раньше это был каталог хоста на FTP).
+PREFIX = "collect"
+
 DEFAULT_OUT = os.path.join(PROJECT, "backup-downloads")
 PRIVATE_KEY = os.path.join(PROJECT, "backup-keys", "backup-private.pem")
 ARCHIVE_RE = re.compile(r"^(.+)-(\d{8}T\d{6}Z)\.tar\.gz\.enc$")
 
+# Подпись пустого тела. Для всех запросов чтения тело пустое, и это значение —
+# часть подписи, а не деталь реализации.
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+TIMEOUT = 300
+ALGORITHM = "AWS4-HMAC-SHA256"
+SIGNED_HEADERS = "host;x-amz-content-sha256;x-amz-date"
 
+
+# --------------------------------------------------------------------- ошибки
+class S3Error(Exception):
+    """Запрос отвергнут хранилищем. Хранит код и тело ответа."""
+
+    def __init__(self, status: int, body: str, url: str = ""):
+        self.status = status
+        self.body = body
+        self.url = url
+        self.code = _xml_field(body, "Code")
+        self.message = _xml_field(body, "Message")
+        # Ошибка транспорта (нет DNS, отказ в соединении, таймаут) приходит без
+        # XML: `code` и `message` пусты, и `HTTP 0` ничего не объясняет. В этом
+        # случае причиной служит само тело — оно и попадает в текст.
+        #
+        # A transport failure (DNS, refused, timeout) arrives with no XML, so `code`
+        # and `message` are empty and `HTTP 0` explains nothing. Fall back to the
+        # body, which IS the reason in that case.
+        if self.code or self.message:
+            detail = f"HTTP {status} {self.code or ''} {self.message or ''}".strip()
+        else:
+            detail = (body or "").strip() or f"HTTP {status}"
+        super().__init__(detail)
+
+    def hint(self) -> str:
+        """Понятная причина и что именно поправить.
+
+        WHY: `SignatureDoesNotMatch` — не диагноз, а симптом. Без подсказки
+        оператор идёт менять ключи наугад и может сломать рабочий доступ.
+        """
+        code = self.code or ""
+        if code == "SignatureDoesNotMatch":
+            return ("Не совпала подпись. Проверьте secret_key (частая причина — "
+                    "лишний пробел или обрезанный хвост) и region=ru-1. "
+                    "Подпись живёт 15 минут: отстающие часы машины дают тот же код.")
+        if code == "AccessDenied":
+            return ("Ключу не разрешены s3:ListBucket и s3:GetObject. "
+                    "Права выдаются в консоли хранилища; удаление намеренно не "
+                    "выдаётся — срок жизни объектов задаёт lifecycle.")
+        if code == "NoSuchBucket":
+            return ("Бакета с таким именем нет. Проверьте bucket= — это "
+                    "идентификатор бакета, а не его отображаемое имя.")
+        if code in ("AuthorizationHeaderMalformed", "PermanentRedirect"):
+            return (f"Похоже, регион не тот. В ответе указан ожидаемый регион; "
+                    f"сейчас задан region={self.message or '?'}.")
+        if code in ("InvalidAccessKeyId",):
+            return "Такого access_key нет. Проверьте, что скопирован ключ, а не его имя."
+        if code == "RequestTimeTooSkewed":
+            return "Часы машины сильно отстают или убежали. Подпись привязана к UTC."
+        return ""
+
+
+def _xml_field(body: str, tag: str) -> str:
+    """Достать значение тега из XML-ошибки S3, не падая на неожиданном ответе.
+
+    Регулярка, а не ElementTree: тело ошибки приходит и от прокси, и от
+    балансировщика, то есть может быть HTML. Парсер упал бы, а нам нужен код.
+    """
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", body or "", re.S)
+    return match.group(1).strip() if match else ""
+
+
+# ------------------------------------------------------------------ настройки
 def read_conf() -> dict:
     """Прочитать ~/.vps-backup.conf, если он есть. Переменные окружения сильнее."""
     conf = {}
@@ -67,61 +159,212 @@ def read_conf() -> dict:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, _, value = line.partition("=")
-                conf[key.strip()] = value.strip()
+                conf[key.strip().lower()] = value.strip()
     return conf
 
 
-def connect(args) -> ftplib.FTP:
-    conf = read_conf()
-    host = args.host or DEFAULT_HOST or conf.get("host")
-    port = args.port or int(conf.get("port") or 21)
-    user = args.user or DEFAULT_USER or conf.get("user")
-    password = os.environ.get("BACKUP_FTP_PASS") or conf.get("pass")
-    if not host:
-        sys.exit(
-            "не задан адрес хранилища.\n"
-            "  Задайте BACKUP_FTP_HOST, либо строку host= в ~/.vps-backup.conf.\n"
-            "  Адрес намеренно не зашит в скрипт: он публикуется.")
-    if not user or not password:
-        sys.exit(
-            "нет доступа к FTP.\n"
-            "  Задайте BACKUP_FTP_USER и BACKUP_FTP_PASS, либо строки\n"
-            "  user= и pass= в ~/.vps-backup.conf")
-    ftp = ftplib.FTP()
-    ftp.connect(host, port, timeout=60)
-    ftp.login(user, password)
-    ftp.set_pasv(True)
-    return ftp
+def resolve(conf: dict) -> dict:
+    """Собрать действующие настройки: окружение сильнее конфига, конфиг — умолчаний."""
+
+    def get(env_name, conf_keys, default=""):
+        value = (os.environ.get(env_name) or "").strip()
+        if value:
+            return value
+        for name in conf_keys:
+            value = (conf.get(name) or "").strip()
+            if value:
+                return value
+        return default
+
+    return {
+        "bucket": get("BACKUP_S3_BUCKET", ("s3_bucket", "bucket")),
+        "endpoint": get("BACKUP_S3_ENDPOINT", ("s3_endpoint", "endpoint"), DEFAULT_ENDPOINT),
+        "region": get("BACKUP_S3_REGION", ("s3_region", "region"), DEFAULT_REGION),
+        "access_key": get("BACKUP_S3_ACCESS_KEY", ("s3_access_key", "access_key")),
+        "secret_key": get("BACKUP_S3_SECRET_KEY", ("s3_secret_key", "secret_key")),
+    }
 
 
-def walk(ftp: ftplib.FTP, path: str = "/", depth: int = 0) -> list:
-    """Рекурсивно перечислить файлы. -> [(путь, размер)]"""
-    if depth > 3:
-        return []
-    entries = []
-    try:
-        listing = []
-        ftp.retrlines(f"LIST {path}", listing.append)
-    except ftplib.error_perm as exc:
-        sys.stderr.write(f"  не прочитать {path}: {exc}\n")
-        return []
-    for line in listing:
-        parts = line.split()
-        if len(parts) < 9:
-            continue
-        name = " ".join(parts[8:])
-        if name in (".", ".."):
-            continue
-        full = f"{path.rstrip('/')}/{name}"
-        if line.startswith("d"):
-            entries += walk(ftp, full, depth + 1)
-        else:
-            try:
-                size = int(parts[4])
-            except ValueError:
-                size = 0
-            entries.append((full, size))
-    return entries
+def require(settings: dict) -> None:
+    """Отказать с точным шаблоном, если ключей нет. Молча ходить в сеть нельзя."""
+    missing = [name for name in ("bucket", "access_key", "secret_key")
+               if not settings.get(name)]
+    if not missing:
+        return
+    sys.exit(
+        "нет доступа к хранилищу: не задано " + ", ".join(missing) + ".\n"
+        "  Задайте переменные окружения BACKUP_S3_BUCKET, BACKUP_S3_ACCESS_KEY,\n"
+        "  BACKUP_S3_SECRET_KEY или добавьте в ~/.vps-backup.conf строки:\n"
+        "\n"
+        "      bucket=<bucket-id>\n"
+        "      endpoint=s3.twcstorage.ru\n"
+        "      region=ru-1\n"
+        "      access_key=<access-key>\n"
+        "      secret_key=<secret-key>\n"
+        "\n"
+        "  Значения намеренно не зашиты в скрипт: он публикуется.")
+
+
+# -------------------------------------------------------------------- подпись
+def _uri(value: str) -> str:
+    """URI-кодирование одного сегмента по требованиям SigV4.
+
+    Отличие от urllib.parse.quote по умолчанию: `~` не кодируется, а `/` — да.
+    AWS требует кодировать ВСЁ, кроме unreserved-символов A-Za-z0-9-._~.
+    """
+    return urllib.parse.quote(value, safe="-_.~")
+
+
+def _canonical_uri(bucket: str, key: str = "") -> str:
+    """Путь в path-style виде: /<bucket>/<key>, каждый сегмент закодирован.
+
+    path-style, а не virtual-host: так хранилище отдаёт бакеты, и подпись
+    обязана совпадать с фактическим путём запроса байт в байт.
+    """
+    path = "/" + _uri(bucket)
+    if key:
+        path += "/" + "/".join(_uri(part) for part in key.split("/"))
+    return path
+
+
+def _canonical_query(params) -> str:
+    """Каноническая строка запроса: параметры отсортированы и закодированы."""
+    encoded = sorted((_uri(name), _uri(value)) for name, value in params)
+    return "&".join(f"{name}={value}" for name, value in encoded)
+
+
+def sign(secret: str, region: str, method: str, host: str, path: str,
+         query: str, amz_date: str) -> str:
+    """Посчитать подпись SigV4. Отдельная функция — её проверяют тесты."""
+    datestamp = amz_date[:8]
+    canonical_headers = (
+        f"host:{host}\n"
+        f"x-amz-content-sha256:{EMPTY_SHA256}\n"
+        f"x-amz-date:{amz_date}\n")
+    # Пустая строка между URI и query — это пустой query string, а не форматирование.
+    canonical_request = (
+        f"{method}\n{path}\n{query}\n{canonical_headers}\n"
+        f"{SIGNED_HEADERS}\n{EMPTY_SHA256}")
+    scope = f"{datestamp}/{region}/s3/aws4_request"
+    string_to_sign = (
+        f"{ALGORITHM}\n{amz_date}\n{scope}\n"
+        + hashlib.sha256(canonical_request.encode("utf-8")).hexdigest())
+
+    key = ("AWS4" + secret).encode("utf-8")
+    for part in (datestamp, region, "s3", "aws4_request"):
+        key = hmac.new(key, part.encode("utf-8"), hashlib.sha256).digest()
+    return hmac.new(key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def scope_of(region: str, amz_date: str) -> str:
+    return f"{amz_date[:8]}/{region}/s3/aws4_request"
+
+
+# -------------------------------------------------------------------- клиент
+class Store:
+    """Минимальный клиент S3: перечислить и скачать. Больше ничего не нужно."""
+
+    def __init__(self, settings: dict):
+        self.bucket = settings["bucket"]
+        self.region = settings["region"]
+        self.access_key = settings["access_key"]
+        self.secret_key = settings["secret_key"]
+        raw = (settings.get("endpoint") or DEFAULT_ENDPOINT).strip()
+        if "://" not in raw:
+            raw = "https://" + raw
+        parts = urllib.parse.urlsplit(raw)
+        # netloc, а не hostname: он сохраняет порт, если он указан, а заголовок
+        # Host обязан совпадать с подписанным — вместе с портом.
+        self.scheme = parts.scheme or "https"
+        self.host = parts.netloc
+        if not self.host:
+            raise ValueError(f"не разобрать адрес хранилища: {settings.get('endpoint')!r}")
+
+    # -- низкий уровень ----------------------------------------------------
+    def _request(self, method: str, key: str = "", params=()) -> bytes:
+        amz_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        path = _canonical_uri(self.bucket, key)
+        query = _canonical_query(params)
+        signature = sign(self.secret_key, self.region, method, self.host,
+                         path, query, amz_date)
+        authorization = (
+            f"{ALGORITHM} Credential={self.access_key}/{scope_of(self.region, amz_date)}, "
+            f"SignedHeaders={SIGNED_HEADERS}, Signature={signature}")
+        url = f"{self.scheme}://{self.host}{path}" + (f"?{query}" if query else "")
+        request = urllib.request.Request(url, method=method, headers={
+            "Host": self.host,
+            "x-amz-content-sha256": EMPTY_SHA256,
+            "x-amz-date": amz_date,
+            "Authorization": authorization,
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")
+            raise S3Error(exc.code, body, url) from None
+        except urllib.error.URLError as exc:
+            raise S3Error(0, f"{exc.reason}", url) from None
+
+    # -- операции ----------------------------------------------------------
+    def list_objects(self, prefix: str = PREFIX + "/") -> list:
+        """Перечислить объекты. -> [(key, size)]
+
+        Пагинация обязательна: S3 отдаёт максимум 1000 ключей за ответ и
+        помечает остаток через IsTruncated. Без цикла бэкапы после тысячного
+        объекта просто исчезали бы из вывода — молча.
+        """
+        entries, token = [], None
+        while True:
+            params = [("list-type", "2"), ("prefix", prefix), ("max-keys", "1000")]
+            if token:
+                params.append(("continuation-token", token))
+            root = ET.fromstring(self._request("GET", "", params))
+            _strip_namespaces(root)
+            for item in root.findall("Contents"):
+                key = (item.findtext("Key") or "")
+                if not key:
+                    continue
+                try:
+                    size = int(item.findtext("Size") or 0)
+                except ValueError:
+                    size = 0
+                entries.append((key, size))
+            truncated = (root.findtext("IsTruncated") or "false").lower() == "true"
+            token = root.findtext("NextContinuationToken")
+            if not truncated or not token:
+                return entries
+
+    def get(self, key: str) -> bytes:
+        return self._request("GET", key)
+
+
+def _strip_namespaces(root) -> None:
+    """Убрать `{ns}` из тегов, чтобы findall("Contents") работал.
+
+    Пространство имён в ответе S3 задано, и без снятия теги выглядят как
+    `{http://s3.amazonaws.com/doc/2006-03-01/}Contents` — поиск по короткому
+    имени не находил бы ничего, и список всегда был бы пустым.
+    """
+    for element in root.iter():
+        if isinstance(element.tag, str) and element.tag.startswith("{"):
+            element.tag = element.tag.split("}", 1)[1]
+
+
+# ------------------------------------------------------------------ вывод
+def display(key: str) -> str:
+    """Ключ в прежнем виде пути: без префикса collect/ и с ведущим слэшем."""
+    if key.startswith(PREFIX + "/"):
+        key = key[len(PREFIX) + 1:]
+    return "/" + key.lstrip("/")
+
+
+def normalize_key(value: str) -> str:
+    """Принять путь в любом из видов: /HOST/f, HOST/f, collect/HOST/f."""
+    key = (value or "").strip().lstrip("/")
+    if not key.startswith(PREFIX + "/"):
+        key = f"{PREFIX}/{key}"
+    return key
 
 
 def human(n: int) -> str:
@@ -186,17 +429,15 @@ def show(plain: bytes) -> None:
         print(f"    (не tar.gz: {exc}; {len(plain)} байт)")
 
 
+# -------------------------------------------------------------------- main
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Забрать и расшифровать бэкапы с FTP.")
-    parser.add_argument("--host", default=DEFAULT_HOST, help="адрес FTP")
-    parser.add_argument("--port", type=int, default=21)
-    parser.add_argument("--user", help="логин FTP (иначе из окружения/конфига)")
+        description="Забрать и расшифровать бэкапы из S3.")
     parser.add_argument("--list", action="store_true", help="только перечислить")
     parser.add_argument("--host-dir", dest="host_dir",
                         help="каталог хоста внутри хранилища (host directory)")
     parser.add_argument("--name", help="метка архива (etc-wireguard, phobos, …)")
-    parser.add_argument("--get", help="точный путь на FTP для одного файла")
+    parser.add_argument("--get", help="точный ключ объекта для одного файла")
     parser.add_argument("--out", default=DEFAULT_OUT, help="куда сохранять")
     parser.add_argument("--list-contents", action="store_true",
                         help="показать содержимое архива, не распаковывая")
@@ -212,17 +453,24 @@ def main(argv=None) -> int:
     # write so both the directory and the files inherit it.
     os.umask(0o077)
 
+    settings = resolve(read_conf())
+    require(settings)
+    store = Store(settings)
+
     os.makedirs(args.out, exist_ok=True)
-    ftp = connect(args)
     try:
         if args.get:
-            targets = [(args.get, -1)]
+            key = normalize_key(args.get)
+            targets = [(display(key), -1, key)]
         else:
-            every = walk(ftp)
-            targets = every
+            every = store.list_objects()
+            targets = [(display(key), size, key) for key, size in every
+                       # Служебные объекты хранилища начинаются с точки и
+                       # бэкапами не являются; показывать их в списке — шум.
+                       if not os.path.basename(key).startswith(".")]
             if args.host_dir:
                 prefix = "/" + args.host_dir.strip("/") + "/"
-                targets = [(p, s) for p, s in targets if p.startswith(prefix)]
+                targets = [(p, s, k) for p, s, k in targets if p.startswith(prefix)]
             if args.name:
                 # ТОЧНОЕ СОВПАДЕНИЕ ПО МЕТКЕ, А НЕ ПРЕФИКС. `startswith(name + "-")`
                 # означал, что `--name wg` забирал и `wg-configs-…`: у наборов
@@ -236,7 +484,7 @@ def main(argv=None) -> int:
                 # the pattern pins both the label and the timestamp shape.
                 wanted = re.compile(
                     r"^" + re.escape(args.name) + r"-\d{8}T\d{6}Z\.tar\.gz\.enc$")
-                targets = [(p, s) for p, s in targets
+                targets = [(p, s, k) for p, s, k in targets
                            if wanted.match(os.path.basename(p))]
 
         if not targets:
@@ -245,7 +493,7 @@ def main(argv=None) -> int:
 
         print(f"=== найдено {len(targets)} файл(ов) ===")
         total = 0
-        for path, size in targets:
+        for path, size, _key in targets:
             if size >= 0:
                 total += size
             print(f"  {human(size) if size >= 0 else '?':>10}  {path}")
@@ -256,16 +504,17 @@ def main(argv=None) -> int:
             return 0
 
         print()
-        for path, size in targets:
+        for path, _size, key in targets:
             local = os.path.join(args.out, os.path.basename(path))
             print(f"=== {path} ===")
-            buffer = io.BytesIO()
             try:
-                ftp.retrbinary(f"RETR {path}", buffer.write)
-            except ftplib.error_perm as exc:
+                blob = store.get(key)
+            except S3Error as exc:
                 print(f"    скачать не удалось: {exc}")
+                hint = exc.hint()
+                if hint:
+                    print(f"    {hint}")
                 continue
-            blob = buffer.getvalue()
             print(f"    скачано {human(len(blob))}")
 
             if not blob.startswith(b"VPSB"):
@@ -290,11 +539,12 @@ def main(argv=None) -> int:
             if args.list_contents:
                 show(plain)
         return 0
-    finally:
-        try:
-            ftp.quit()
-        except Exception:
-            pass
+    except S3Error as exc:
+        print(f"хранилище недоступно: {exc}", file=sys.stderr)
+        hint = exc.hint()
+        if hint:
+            print(f"  {hint}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

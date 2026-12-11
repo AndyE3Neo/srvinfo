@@ -1,8 +1,10 @@
 # srvinfo — VPS audit and documentation toolkit
 
 Scripts that collect what a VPS actually runs and turn it into documentation.
+Captures and config backups are encrypted on the host, then uploaded to an
+S3 bucket over HTTPS.
 
-## Collect on a host, and send the capture over FTP
+## Collect on a host, and send the capture to the bucket
 
 One command. It installs/refreshes the three scripts in `/usr/local/bin`, takes
 the audit, encrypts it with the public key already on the host, uploads it, and
@@ -65,7 +67,7 @@ Why it is written this way:
 | `/usr/local/bin` | `collect.sh` looks for `capture_routing.sh` there **first**, so the routing section works from any directory. |
 | `.$f.new` | hidden name, so `collect.sh` cannot mistake a partial file for a sibling script. |
 | `CAP=/tmp/$(hostname).txt` | removed **only after** a successful upload. |
-| `--name collect` | retention keeps captures separate from config backups; 4 are kept. |
+| `--name collect` | retention keeps captures separate from config backups; 4 are kept locally. |
 
 **If the network is down** the command still runs the copies already in
 `/usr/local/bin` and warns. It stops only when a file is missing *and* cannot be
@@ -75,32 +77,72 @@ downloaded. **If the upload fails** the capture is kept at `/tmp/<host>.txt`
 ### Required on the host beforehand
 
 - `/etc/vps-backup.pub` — the public key, mode `644`
-- `/etc/vps-backup.conf` — FTP host, login and password, mode `600`, owner root
-- `curl`, `tar`, `gzip`, `openssl`
+- `/etc/vps-backup.conf` — bucket, endpoint, region and the two keys, mode `600`,
+  owner root
+- `curl`, `tar`, `gzip`, `openssl`, `od`
 
 ```bash
 test -r /etc/vps-backup.pub && echo "public key: OK" || echo "public key: MISSING"
 ```
 
+Create the settings file once per host, replacing the placeholders with the real
+values. The file is `600` before anything is written into it, so the keys are never
+readable by another user even for a moment:
+
+```bash
+install -m 600 /dev/null /etc/vps-backup.conf
+cat > /etc/vps-backup.conf <<'EOF'
+s3_bucket=<bucket-id>
+s3_endpoint=s3.twcstorage.ru
+s3_region=ru-1
+s3_access_key=<access-key>
+s3_secret_key=<secret-key>
+pubkey=/etc/vps-backup.pub
+EOF
+```
+
+Every field can be overridden for a single run by an environment variable —
+`BACKUP_S3_BUCKET`, `BACKUP_S3_ENDPOINT`, `BACKUP_S3_REGION`,
+`BACKUP_S3_ACCESS_KEY`, `BACKUP_S3_SECRET_KEY` — which wins over the file. The
+whole file can be redirected with `BACKUP_CONF=/path/to/conf`.
+
+**Uploads use `curl` plus `openssl` only.** The request is signed with AWS
+Signature Version 4, computed in shell: `openssl dgst -sha256 -mac HMAC` over the
+canonical request, `od` to turn the digest into hex. There is no `awscli`
+dependency and nothing to install beyond `coreutils`.
+
+### Retention lives in the bucket, not in the script
+
+The uploader never deletes anything remotely. Object lifetime is set server-side by
+S3 Object Lock (GOVERNANCE, 7 days) plus lifecycle rules, and the IAM user the
+hosts authenticate as deliberately lacks `s3:DeleteObject`. A compromised host
+therefore cannot destroy its own backups — which is exactly when they matter.
+`--keep N` still prunes the local staging directory so the disk does not fill.
+
 ## Fetch and decrypt on the operator machine
 
-FTP settings live in `~/.vps-backup.conf` on **the operator machine** — never on a
-host. The private key stays in `backup-keys/` and never leaves it.
+Bucket settings live in `~/.vps-backup.conf` on **the operator machine** — never on
+a host. The private key stays in `backup-keys/` and never leaves it.
 
 ```bash
 cat > ~/.vps-backup.conf <<'EOF'
-host=<ftp-host>
-port=21
-user=<login>
-pass=<password>
+bucket=<bucket-id>
+endpoint=s3.twcstorage.ru
+region=ru-1
+access_key=<access-key>
+secret_key=<secret-key>
 EOF
 chmod 600 ~/.vps-backup.conf
 
-python tools/fetch_backup.py --list
-python tools/fetch_backup.py --name collect --list-contents
+python fetch_backup.py --list
+python fetch_backup.py --name collect --list-contents
 ```
 
-Downloads land in `backup-downloads/<host>/`.
+Downloads land in `backup-downloads/<host>/`. Objects are addressed path-style,
+`https://<endpoint>/<bucket>/collect/<host>/...`, and the listing walks the
+`collect/` prefix with `--host-dir <host>` matching the directory that follows it.
+The fetcher is standard library only — no `boto3`, no `pip install` — so it runs on
+any machine with Python 3.8+.
 
 > **Archive format.** `secure_backup.sh` below 1.5.0 wrote archives with no HMAC;
 > those are **refused** by the current decryptor rather than restored unchecked.
@@ -112,9 +154,9 @@ The inventory is the source of truth; pages and diagrams are generated from it a
 a validator compares what is written against what the hosts report.
 
 ```bash
-python tools/parse_audit.py --all
-python tools/validate.py
-python tools/build_docs.py
-python tools/serve.py --open        # http://127.0.0.1:8777
-python tools/run_all.py --tests     # everything
+python parse_audit.py --all
+python validate.py
+python build_docs.py
+python serve.py --open        # http://127.0.0.1:8777
+python run_all.py --tests     # everything
 ```
