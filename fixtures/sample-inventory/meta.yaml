@@ -1,0 +1,21 @@
+# Project metadata / Метаданные проекта
+#
+# This is SAMPLE data. Replace it with your real inventory before trusting any page.
+# Это ПРИМЕР. Замените на реальные данные, прежде чем доверять страницам.
+
+project: VPS documentation
+data_status: sample          # sample | partial | verified
+updated: 2026-11-30
+review_cycle_days: 180
+owner: Andy
+
+conventions:
+  naming: "vps-<role>-<nn>  — например vps-edge-01 / e.g. vps-edge-01"
+  ip_plan: |
+    Публичные адреса — из документационных диапазонов (203.0.113.0/24 и т.п.),
+    потому что это пример. При замене на реальные данные используйте свою схему.
+    Public addresses use documentation ranges because this is a sample.
+  secret_storage: |
+    В инвентаре НИКОГДА не хранятся пароли и ключи — только ссылка на хранилище
+    (secrets_ref). / The inventory never stores credentials, only a secrets_ref.
+  sample_marker: "Все домены заканчиваются на .example — это признак примера."

@@ -1,0 +1,151 @@
+# Interconnects / Связи между узлами — SAMPLE DATA
+
+- id: link-wg-mesh-edge-app
+  type: wireguard
+  from: vps-edge-01
+  to: vps-app-01
+  direction: "<->"
+  transport: "udp/51820 (hub) / wg0 10.8.0.1 <-> 10.8.0.2"
+  purpose: "Private network for management, app-to-DB traffic and metrics / приватная сеть"
+  criticality: critical
+  auth: "WireGuard public keys, one peer entry per host"
+  config_ref: /etc/wireguard/wg0.conf (on vps-edge-01)
+  notes: "Единственный канал управления: SSH снаружи закрыт, вход только через hub. / The only management path."
+
+- id: link-wg-mesh-edge-db
+  type: wireguard
+  from: vps-edge-01
+  to: vps-db-01
+  direction: "<->"
+  transport: "wg0 10.8.0.1 <-> 10.8.0.3"
+  purpose: "DB management and replication traffic inside the VPN / управление БД"
+  criticality: critical
+  auth: "WireGuard public keys"
+  config_ref: /etc/wireguard/wg0.conf
+
+- id: link-wg-mesh-edge-mon
+  type: wireguard
+  from: vps-edge-01
+  to: vps-mon-01
+  direction: "<->"
+  transport: "wg0 10.8.0.1 <-> 10.8.0.4"
+  purpose: "Monitoring and backup path / мониторинг и бэкапы"
+  criticality: high
+  auth: "WireGuard public keys"
+  config_ref: /etc/wireguard/wg0.conf
+
+- id: link-proxy-app-http
+  type: reverse-proxy
+  from: vps-edge-01
+  to: svc-app-web
+  direction: "->"
+  transport: "tcp/5678 to 172.18.0.2, HTTP behind TLS"
+  purpose: "Serves app.example.com to the internet / публикация приложения"
+  criticality: critical
+  auth: "shared Docker network + internal TLS check"
+  config_ref: /srv/traefik/dynamic/app.yml
+
+- id: link-proxy-grafana
+  type: reverse-proxy
+  from: vps-edge-01
+  to: svc-mon-grafana
+  direction: "->"
+  transport: "tcp/3000 over wg0, HTTPS at the edge"
+  purpose: "grafana.example.com, restricted to VPN source addresses / дашборды"
+  criticality: medium
+  auth: "TLS + source-IP ACL (10.8.0.0/24)"
+  config_ref: /srv/traefik/dynamic/mon.yml
+  notes: "ACL: имя резолвится публично, но пускает только адреса VPN-пула. / Public name, VPN-only ACL."
+
+- id: link-app-to-db-sql
+  type: http-api
+  from: vps-app-01
+  to: vps-db-01
+  direction: "->"
+  transport: "tcp/5432 over wg0, TLS required (sslmode=require)"
+  purpose: "Application reads and writes the primary database / работа приложения с БД"
+  criticality: critical
+  auth: "password + TLS, per-application role, least privilege"
+  config_ref: "vault://vps/db/postgres (connection string)"
+  notes: "Порт слушает только 10.8.0.3 — публично закрыт. / Bound to the VPN address only."
+
+- id: link-backup-app-mon
+  type: backup
+  from: vps-app-01
+  to: vps-mon-01
+  direction: "->"
+  transport: "tcp/8000 restic REST over wg0"
+  purpose: "Nightly application data backup / ночной бэкап данных приложения"
+  criticality: high
+  auth: "restic repository password + REST basic auth"
+  config_ref: /etc/restic/app.env
+  notes: "Репозиторий зашифрован на клиенте: сервер видит только шифротекст. / Encrypted client-side."
+
+- id: link-backup-db-mon
+  type: backup
+  from: vps-db-01
+  to: vps-mon-01
+  direction: "->"
+  transport: "pgBackRest over SSH (tcp/22 within wg0) + S3 offsite"
+  purpose: "Base backups and WAL archive / базовые бэкапы и WAL"
+  criticality: critical
+  auth: "SSH key + repository passphrase"
+  config_ref: /etc/pgbackrest/pgbackrest.conf
+
+- id: link-backup-edge-mon
+  type: backup
+  from: vps-edge-01
+  to: vps-mon-01
+  direction: "->"
+  transport: "restic over SSH within wg0"
+  purpose: "Edge configuration and acme.json / бэкап конфигурации edge"
+  criticality: high
+  auth: "SSH key + repository passphrase"
+  config_ref: /etc/restic/edge.env
+
+- id: link-mon-scrape-app
+  type: monitoring
+  from: vps-mon-01
+  to: vps-app-01
+  direction: "->"
+  transport: "tcp/9100 (node_exporter), tcp/8080 (cAdvisor) over wg0"
+  purpose: "Metrics scrape every 30s / сбор метрик"
+  criticality: medium
+  auth: "no auth, source-restricted to 10.8.0.4"
+  config_ref: /srv/monitoring/prometheus/prometheus.yml
+
+- id: link-mon-scrape-db
+  type: monitoring
+  from: vps-mon-01
+  to: vps-db-01
+  direction: "->"
+  transport: "tcp/9100 and tcp/9187 over wg0"
+  purpose: "Host and PostgreSQL metrics / метрики хоста и БД"
+  criticality: medium
+  auth: "no auth, source-restricted to 10.8.0.4"
+  config_ref: /srv/monitoring/prometheus/prometheus.yml
+
+- id: link-dns-wg-clients
+  type: dns
+  from: net-wg
+  to: svc-edge-dns
+  direction: "->"
+  transport: "udp/53 and tcp/53 to 10.8.0.1"
+  purpose: "Name resolution inside the VPN, internal zone split / DNS внутри VPN"
+  criticality: high
+  auth: "network-level: reachable only from 10.8.0.0/24"
+  config_ref: /etc/unbound/unbound.conf.d/edge.conf
+
+- id: link-ssh-bastion
+  type: ssh-tunnel
+  from: cli-laptop
+  to: vps-edge-01
+  direction: "<->"
+  transport: "tcp/22 to the edge, then ProxyJump to other hosts"
+  purpose: "Administrative access to every host through one audited entry / админ-доступ"
+  criticality: critical
+  auth: "ed25519 key + passphrase, no password auth, fail2ban"
+  config_ref: "~/.ssh/config (Host *.example.com -> ProxyJump ops@vps-edge-01)"
+  notes: |
+    Прямой SSH на app/db/mon закрыт файрволом: только через бастион.
+    Direct SSH to the other hosts is firewalled; bastion only.

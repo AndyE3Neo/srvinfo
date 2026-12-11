@@ -1,0 +1,193 @@
+# Hosts / Хосты  — SAMPLE DATA (test fixture)
+#
+# This is the original example inventory, kept as a self-consistent fixture so the
+# test suites do not depend on whatever real data currently sits in inventory/.
+# Audit lines that confirm each fact are collected in audit-raw/parsed/*.json.
+
+- id: vps-edge-01
+  name: "Edge / reverse proxy (Helsinki)"
+  provider: Hetzner
+  status: active
+  role: [edge, vpn, dns]
+  environment: prod
+  criticality: critical
+  location:
+    city: Helsinki
+    country: FI
+    datacenter: HEL1
+  ipv4_public: 203.0.113.10
+  ipv6_public: "2001:db8:1::10"
+  private_ips:
+    - iface: wg0
+      cidr: 10.8.0.1/24
+      network: net-wg
+    - iface: docker0
+      cidr: 172.17.0.1/16
+      network: net-docker-default
+  ssh:
+    port: 22
+    user: ops
+    auth: "key:ed25519 + fail2ban; password login disabled"
+    jump_host: null
+  os:
+    distro: Debian
+    version: "12"
+    kernel: "6.1.0-13-amd64"
+    arch: x86_64
+  resources:
+    cpu_cores: 4
+    ram_gb: 8
+    disk_gb: 80
+    traffic_tb: 20
+  backups:
+    enabled: true
+    target: vps-mon-01:/srv/backup/edge
+    schedule: "daily 03:15 Europe/Helsinki"
+    retention: "14 daily / 6 monthly"
+    last_restore_test: 2026-10-12
+  monitoring:
+    agent: node_exporter
+    checks: [http_probe, tls_expiry, disk_free, ssh_reachability]
+  secrets_ref: "vault://vps/ssh/vps-edge-01"
+  notes: |
+    Точка входа наружу: на нём живут публичные 80/443, WireGuard-хаб и reverse proxy
+    для всего остального. Падение = недоступность всех сервисов.
+    Single public entry point: 80/443, the WireGuard hub, and the reverse proxy.
+
+- id: vps-app-01
+  name: "Application host (Nuremberg)"
+  provider: Hetzner
+  status: active
+  role: [app, ci]
+  environment: prod
+  criticality: high
+  location:
+    city: Nuremberg
+    country: DE
+    datacenter: NBG1
+  ipv4_public: 203.0.113.20
+  private_ips:
+    - iface: wg0
+      cidr: 10.8.0.2/24
+      network: net-wg
+    - iface: br-app
+      cidr: 172.18.0.1/16
+      network: net-docker-app
+  ssh:
+    port: 22
+    user: ops
+    auth: "key:ed25519, only via vps-edge-01 (ProxyJump)"
+    jump_host: vps-edge-01
+  os:
+    distro: Debian
+    version: "12"
+    kernel: "6.1.0-13-amd64"
+    arch: x86_64
+  resources:
+    cpu_cores: 8
+    ram_gb: 16
+    disk_gb: 160
+    traffic_tb: 20
+  backups:
+    enabled: true
+    target: vps-mon-01:/srv/backup/app
+    schedule: "daily 02:40 Europe/Berlin"
+    retention: "7 daily / 4 weekly"
+    last_restore_test: 2026-09-28
+  monitoring:
+    agent: node_exporter + cAdvisor
+    checks: [http_probe, container_health, disk_free, backup_age]
+  secrets_ref: "vault://vps/ssh/vps-app-01"
+  notes: |
+    Прикладные контейнеры (compose-стек). Публичных портов нет — всё через edge.
+    Runs the application compose stack. No public ports; everything goes through edge.
+
+- id: vps-db-01
+  name: "Database host (Falkenstein)"
+  provider: Hetzner
+  status: active
+  role: [db, backup]
+  environment: prod
+  criticality: critical
+  location:
+    city: Falkenstein
+    country: DE
+    datacenter: FSN1
+  ipv4_public: 203.0.113.30
+  private_ips:
+    - iface: wg0
+      cidr: 10.8.0.3/24
+      network: net-wg
+  ssh:
+    port: 2222
+    user: dba
+    auth: "key:ed25519, only via vps-edge-01 (ProxyJump)"
+    jump_host: vps-edge-01
+  os:
+    distro: Debian
+    version: "12"
+    kernel: "6.1.0-13-amd64"
+    arch: x86_64
+  resources:
+    cpu_cores: 8
+    ram_gb: 32
+    disk_gb: 320
+    traffic_tb: 20
+  backups:
+    enabled: true
+    target: "vps-mon-01:/srv/backup/db + offsite S3"
+    schedule: "pg_dump 01:30, WAL archive continuous"
+    retention: "30 daily / 12 monthly"
+    last_restore_test: 2026-11-02
+  monitoring:
+    agent: node_exporter + postgres_exporter
+    checks: [replication_lag, disk_free, backup_age, connection_count]
+  secrets_ref: "vault://vps/db/vps-db-01"
+  notes: |
+    Основная БД. Наружу не смотрит вообще: ни одного публичного порта, вход только
+    через WireGuard с edge. / Primary database. No public ports at all.
+
+- id: vps-mon-01
+  name: "Monitoring & backup sink (Amsterdam)"
+  provider: DigitalOcean
+  status: active
+  role: [monitoring, backup]
+  environment: prod
+  criticality: high
+  location:
+    city: Amsterdam
+    country: NL
+    datacenter: AMS3
+  ipv4_public: 203.0.113.40
+  private_ips:
+    - iface: wg0
+      cidr: 10.8.0.4/24
+      network: net-wg
+  ssh:
+    port: 22
+    user: ops
+    auth: "key:ed25519, only via vps-edge-01 (ProxyJump)"
+    jump_host: vps-edge-01
+  os:
+    distro: Ubuntu
+    version: "24.04"
+    kernel: "6.8.0-45-generic"
+    arch: x86_64
+  resources:
+    cpu_cores: 2
+    ram_gb: 4
+    disk_gb: 200
+    traffic_tb: 4
+  backups:
+    enabled: true
+    target: "offsite S3 (inventory itself: this git repository)"
+    schedule: "daily 04:00 Europe/Amsterdam"
+    retention: "30 daily"
+    last_restore_test: 2026-11-10
+  monitoring:
+    agent: "none (it is the monitor)"
+    checks: [self_check]
+  secrets_ref: "vault://vps/ssh/vps-mon-01"
+  notes: |
+    Сюда стекаются метрики и бэкапы. Отдельный провайдер — чтобы падение Hetzner
+    не унесло сразу и данные, и бэкапы. / Separate provider on purpose.

@@ -1,0 +1,154 @@
+# Containers / Контейнеры — SAMPLE DATA
+
+- id: ctr-traefik
+  server_id: vps-edge-01
+  name: traefik
+  image: traefik
+  tag: v3.1
+  digest: "sha256:0000…sample…0001"
+  compose_file: /srv/traefik/docker-compose.yml
+  restart_policy: unless-stopped
+  networks:
+    - {name: edge-proxy, mode: bridge}
+  volumes:
+    - {host: /srv/traefik/acme.json, container: /acme.json, mode: rw}
+    - {host: /srv/traefik/logs,     container: /var/log/traefik, mode: rw}
+    - {host: /var/run/docker.sock,  container: /var/run/docker.sock, mode: ro}
+  env_from: /srv/traefik/.env
+  ports:
+    - {proto: tcp, port: 80,   bind: "0.0.0.0", exposure: public, allowed_from: any, purpose: "HTTP"}
+    - {proto: tcp, port: 443,  bind: "0.0.0.0", exposure: public, allowed_from: any, purpose: "HTTPS"}
+  healthcheck: "traefik healthcheck"
+  depends_on: []
+  update_policy: pinned
+  notes: "Docker-сокет примонтирован только для чтения — это осознанное решение. / Socket mounted read-only on purpose."
+
+- id: ctr-app-web
+  server_id: vps-app-01
+  name: app-web
+  image: n8nio/n8n
+  tag: "1.64"
+  digest: "sha256:0000…sample…0002"
+  compose_file: /srv/app/docker-compose.yml
+  restart_policy: unless-stopped
+  networks:
+    - {name: app-internal, mode: bridge}
+  volumes:
+    - {host: /srv/app/data,   container: /home/node/.n8n, mode: rw}
+    - {host: /srv/app/logs,   container: /logs,          mode: rw}
+  env_from: /srv/app/.env
+  ports:
+    - {proto: tcp, port: 5678, bind: "172.18.0.2", exposure: vpn, allowed_from: vps-edge-01, purpose: "App HTTP behind the proxy"}
+  healthcheck: "wget -qO- http://localhost:5678/healthz"
+  depends_on: [ctr-app-db]
+  update_policy: manual
+  notes: "Обновление только после бэкапа и проверки на stage. / Update only after a backup and a stage check."
+
+- id: ctr-app-db
+  server_id: vps-app-01
+  name: app-db
+  image: postgres
+  tag: "16.4-alpine"
+  compose_file: /srv/app/docker-compose.yml
+  restart_policy: always
+  networks:
+    - {name: app-internal, mode: bridge}
+  volumes:
+    - {host: /srv/app/pgdata, container: /var/lib/postgresql/data, mode: rw}
+  env_from: /srv/app/.env
+  ports: []
+  healthcheck: "pg_isready -U app"
+  depends_on: []
+  update_policy: pinned
+  notes: "Локальный кэш приложения; основная БД — на vps-db-01. / Local cache DB; the primary one lives on vps-db-01."
+
+- id: ctr-app-runner
+  server_id: vps-app-01
+  name: ci-runner
+  image: woodpeckerci/woodpecker-agent
+  tag: "2.7"
+  compose_file: /srv/ci/docker-compose.yml
+  restart_policy: unless-stopped
+  networks:
+    - {name: app-internal, mode: bridge}
+  volumes:
+    - {host: /var/run/docker.sock, container: /var/run/docker.sock, mode: rw}
+  env_from: /srv/ci/.env
+  ports: []
+  healthcheck: none
+  depends_on: []
+  update_policy: manual
+  notes: "RW-доступ к сокету = фактически root на хосте. Держать только для доверенных репозиториев. / Socket RW means root-equivalent."
+
+- id: ctr-mon-prometheus
+  server_id: vps-mon-01
+  name: prometheus
+  image: prom/prometheus
+  tag: "v2.54"
+  compose_file: /srv/monitoring/docker-compose.yml
+  restart_policy: unless-stopped
+  networks:
+    - {name: monitoring, mode: bridge}
+  volumes:
+    - {host: /srv/monitoring/prometheus, container: /etc/prometheus, mode: ro}
+    - {host: /srv/monitoring/prometheus/data, container: /prometheus, mode: rw}
+  env_from: /srv/monitoring/.env
+  ports:
+    - {proto: tcp, port: 9090, bind: "10.8.0.4", exposure: vpn, allowed_from: net-wg, purpose: "UI/API over VPN"}
+  healthcheck: "wget -qO- http://localhost:9090/-/healthy"
+  depends_on: []
+  update_policy: manual
+
+- id: ctr-mon-grafana
+  server_id: vps-mon-01
+  name: grafana
+  image: grafana/grafana-oss
+  tag: "11.2"
+  compose_file: /srv/monitoring/docker-compose.yml
+  restart_policy: unless-stopped
+  networks:
+    - {name: monitoring, mode: bridge}
+  volumes:
+    - {host: /srv/monitoring/grafana/provisioning, container: /etc/grafana/provisioning, mode: ro}
+    - {host: /srv/monitoring/grafana/data,         container: /var/lib/grafana,           mode: rw}
+  env_from: /srv/monitoring/.env
+  ports:
+    - {proto: tcp, port: 3000, bind: "10.8.0.4", exposure: vpn, allowed_from: net-wg, purpose: "UI over VPN"}
+  healthcheck: "wget -qO- http://localhost:3000/api/health"
+  depends_on: [ctr-mon-prometheus]
+  update_policy: manual
+
+- id: ctr-mon-uptime
+  server_id: vps-mon-01
+  name: uptime-kuma
+  image: louislam/uptime-kuma
+  tag: "1.23"
+  compose_file: /srv/monitoring/docker-compose.yml
+  restart_policy: unless-stopped
+  networks:
+    - {name: monitoring, mode: bridge}
+  volumes:
+    - {host: /srv/monitoring/uptime, container: /app/data, mode: rw}
+  ports:
+    - {proto: tcp, port: 3001, bind: "10.8.0.4", exposure: vpn, allowed_from: net-wg, purpose: "UI over VPN"}
+  healthcheck: none
+  depends_on: []
+  update_policy: manual
+
+- id: ctr-mon-restic
+  server_id: vps-mon-01
+  name: restic-rest
+  image: restic/rest-server
+  tag: "0.12"
+  compose_file: /srv/monitoring/docker-compose.yml
+  restart_policy: always
+  networks:
+    - {name: monitoring, mode: bridge}
+  volumes:
+    - {host: /srv/backup, container: /data, mode: rw}
+  env_from: /srv/monitoring/.env
+  ports:
+    - {proto: tcp, port: 8000, bind: "10.8.0.4", exposure: vpn, allowed_from: net-wg, purpose: "restic endpoint over VPN"}
+  healthcheck: "wget -qO- http://localhost:8000/health"
+  depends_on: []
+  update_policy: pinned

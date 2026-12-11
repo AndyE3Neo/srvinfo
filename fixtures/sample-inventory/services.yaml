@@ -1,0 +1,298 @@
+# Services / Сервисы — SAMPLE DATA
+
+- id: svc-edge-traefik
+  server_id: vps-edge-01
+  name: Traefik
+  kind: docker
+  container_id: ctr-traefik
+  status: running
+  purpose: "Reverse proxy: TLS termination and routing for all public names / реверс-прокси и TLS"
+  ports:
+    - {proto: tcp, port: 80,   bind: "0.0.0.0", exposure: public,    allowed_from: any,  purpose: "HTTP -> HTTPS redirect"}
+    - {proto: tcp, port: 443,  bind: "0.0.0.0", exposure: public,    allowed_from: any,  purpose: "HTTPS for all published sites"}
+    - {proto: tcp, port: 8080, bind: "127.0.0.1", exposure: localhost, allowed_from: localhost, purpose: "Traefik dashboard"}
+  depends_on: [svc-edge-docker]
+  config_path: /srv/traefik/docker-compose.yml
+  data_paths: [/srv/traefik/acme.json]
+  log_paths: [/srv/traefik/logs]
+  reverse_proxy:
+    via: self
+    hostname: "*.example.com"
+    path: /
+    tls: "Let's Encrypt, auto-renew"
+  backup:
+    covered: true
+    method: "acme.json + compose in host backup"
+    schedule: daily
+  secrets_ref: "vault://vps/edge/traefik"
+  docs_url: https://doc.traefik.io/traefik/
+  notes: "Точка отказа №1: без него недоступен ни один сайт. / Single point of failure #1."
+
+- id: svc-edge-wireguard
+  server_id: vps-edge-01
+  name: WireGuard hub
+  kind: systemd
+  unit: wg-quick@wg0.service
+  status: running
+  purpose: "VPN hub: private access to the fleet and to LAN / VPN-хаб для доступа к серверам"
+  ports:
+    - {proto: udp, port: 51820, bind: "0.0.0.0", exposure: public, allowed_from: any, purpose: "WireGuard handshake (only port open for VPN)"}
+  depends_on: []
+  config_path: /etc/wireguard/wg0.conf
+  log_paths: [journalctl -u wg-quick@wg0]
+  backup:
+    covered: true
+    method: "wg0.conf in host backup (private keys redacted before commit)"
+    schedule: daily
+  secrets_ref: "vault://vps/edge/wireguard"
+  docs_url: https://www.wireguard.com/quickstart/
+  notes: "Ключи хранятся только в vault; в инвентаре — ссылка. / Keys live in the vault only."
+
+- id: svc-edge-docker
+  server_id: vps-edge-01
+  name: Docker Engine
+  kind: systemd
+  unit: docker.service
+  status: running
+  purpose: "Container runtime on the edge host / среда для контейнеров"
+  ports: []
+  depends_on: []
+  config_path: /etc/docker/daemon.json
+  backup:
+    covered: false
+    method: "not backed up: stateless runtime"
+    schedule: n/a
+  notes: "Восстанавливается из compose-файлов, состояние — в томах. / Rebuildable from compose."
+
+- id: svc-edge-dns
+  server_id: vps-edge-01
+  name: Unbound resolver
+  kind: systemd
+  unit: unbound.service
+  status: running
+  purpose: "Recursive DNS for the WireGuard network / рекурсивный DNS для VPN"
+  ports:
+    - {proto: udp, port: 53, bind: "10.8.0.1", exposure: vpn, allowed_from: net-wg, purpose: "DNS for VPN clients"}
+    - {proto: tcp, port: 53, bind: "10.8.0.1", exposure: vpn, allowed_from: net-wg, purpose: "DNS over TCP for VPN clients"}
+  depends_on: []
+  config_path: /etc/unbound/unbound.conf.d/edge.conf
+  backup:
+    covered: true
+    method: "config in host backup"
+    schedule: daily
+  notes: "Наружу 53 не открыт — только внутрь VPN. / DNS is not exposed to the internet."
+
+- id: svc-edge-fail2ban
+  server_id: vps-edge-01
+  name: fail2ban
+  kind: systemd
+  unit: fail2ban.service
+  status: running
+  purpose: "Brute-force protection for SSH and the proxy / защита от перебора"
+  ports: []
+  depends_on: []
+  config_path: /etc/fail2ban/jail.d/edge.local
+  backup: {covered: true, method: "config in host backup", schedule: daily}
+
+# ---------------------------------------------------------------- app host
+
+- id: svc-app-docker
+  server_id: vps-app-01
+  name: Docker Engine
+  kind: systemd
+  unit: docker.service
+  status: running
+  purpose: "Container runtime for the application stack / среда для приложений"
+  ports:
+    - {proto: tcp, port: 2375, bind: "127.0.0.1", exposure: localhost, allowed_from: localhost, purpose: "Docker API bound to loopback only"}
+  depends_on: []
+  config_path: /etc/docker/daemon.json
+  backup: {covered: false, method: "stateless runtime", schedule: n/a}
+
+- id: svc-app-web
+  server_id: vps-app-01
+  name: Application web (n8n and friends)
+  kind: docker
+  container_id: ctr-app-web
+  status: running
+  purpose: "Business app served behind the edge proxy / приложение за прокси"
+  ports:
+    - {proto: tcp, port: 5678, bind: "172.18.0.2", exposure: vpn, allowed_from: vps-edge-01, purpose: "App HTTP for the reverse proxy only"}
+  depends_on: [svc-app-docker, ctr-app-db]
+  config_path: /srv/app/docker-compose.yml
+  data_paths: [/srv/app/data]
+  log_paths: [/srv/app/logs]
+  reverse_proxy:
+    via: svc-edge-traefik
+    hostname: app.example.com
+    path: /
+    tls: "Let's Encrypt via edge"
+  backup:
+    covered: true
+    method: "nightly tar of /srv/app/data + DB dump"
+    schedule: "daily 02:40"
+  secrets_ref: "vault://vps/app/web"
+  notes: "Публикуется только через edge по имени app.example.com. / Published only via the edge proxy."
+
+- id: svc-app-runner
+  server_id: vps-app-01
+  name: CI runner (Woodpecker agent)
+  kind: docker
+  container_id: ctr-app-runner
+  status: running
+  purpose: "Builds and deploys from the git repo / сборка и деплой"
+  ports: []
+  depends_on: [svc-app-docker]
+  config_path: /srv/ci/docker-compose.yml
+  backup: {covered: false, method: "stateless: rebuilds from git", schedule: n/a}
+  secrets_ref: "vault://vps/app/ci"
+  notes: "Имеет доступ к Docker-сокету — считаем его привилегированным. / Has docker socket access."
+
+- id: svc-app-backup-agent
+  server_id: vps-app-01
+  name: restic backup timer
+  kind: systemd
+  unit: restic-backup.timer
+  status: running
+  purpose: "Ships application data to vps-mon-01 / отправка бэкапов"
+  ports: []
+  depends_on: [svc-app-web]
+  config_path: /etc/restic/app.env
+  backup: {covered: false, method: "it is the backup mechanism", schedule: "daily 02:40"}
+  secrets_ref: "vault://vps/app/restic"
+
+# ---------------------------------------------------------------- db host
+
+- id: svc-db-postgres
+  server_id: vps-db-01
+  name: PostgreSQL 16
+  kind: systemd
+  unit: postgresql@16-main.service
+  status: running
+  purpose: "Primary application database / основная БД приложения"
+  ports:
+    - {proto: tcp, port: 5432, bind: "10.8.0.3", exposure: vpn, allowed_from: "vps-app-01 (10.8.0.2)", purpose: "SQL from the app host only"}
+  depends_on: []
+  config_path: /etc/postgresql/16/main/postgresql.conf
+  data_paths: [/var/lib/postgresql/16/main]
+  log_paths: [/var/log/postgresql]
+  backup:
+    covered: true
+    method: "pg_dump + continuous WAL archive to vps-mon-01"
+    schedule: "dump 01:30, WAL continuous"
+  secrets_ref: "vault://vps/db/postgres"
+  docs_url: https://www.postgresql.org/docs/16/
+  notes: |
+    Слушает только адрес в WireGuard. Публичного 5432 нет — проверяется валидатором.
+    Listens on the WireGuard address only; there is no public 5432.
+
+- id: svc-db-backup
+  server_id: vps-db-01
+  name: pgBackRest
+  kind: systemd
+  unit: pgbackrest.service
+  status: running
+  purpose: "Scheduled base backups and retention / базовые бэкапы и хранение"
+  ports: []
+  depends_on: [svc-db-postgres]
+  config_path: /etc/pgbackrest/pgbackrest.conf
+  backup: {covered: false, method: "it is the backup mechanism", schedule: "daily 01:30"}
+  secrets_ref: "vault://vps/db/pgbackrest"
+
+- id: svc-db-node-exporter
+  server_id: vps-db-01
+  name: node_exporter + postgres_exporter
+  kind: systemd
+  unit: node_exporter.service
+  status: running
+  purpose: "Metrics for the monitoring host / метрики"
+  ports:
+    - {proto: tcp, port: 9100, bind: "10.8.0.3", exposure: vpn, allowed_from: vps-mon-01, purpose: "node metrics scrape"}
+    - {proto: tcp, port: 9187, bind: "10.8.0.3", exposure: vpn, allowed_from: vps-mon-01, purpose: "postgres metrics scrape"}
+  depends_on: []
+  backup: {covered: false, method: "stateless", schedule: n/a}
+
+# ---------------------------------------------------------------- monitoring host
+
+- id: svc-mon-prometheus
+  server_id: vps-mon-01
+  name: Prometheus
+  kind: docker
+  container_id: ctr-mon-prometheus
+  status: running
+  purpose: "Metrics storage and alerting rules / хранение метрик и правила"
+  ports:
+    - {proto: tcp, port: 9090, bind: "10.8.0.4", exposure: vpn, allowed_from: net-wg, purpose: "Prometheus UI and API over VPN"}
+  depends_on: [svc-mon-docker]
+  config_path: /srv/monitoring/docker-compose.yml
+  data_paths: [/srv/monitoring/prometheus/data]
+  backup:
+    covered: true
+    method: "config in git; TSDB not backed up by design"
+    schedule: "config only"
+  secrets_ref: "vault://vps/mon/prometheus"
+
+- id: svc-mon-grafana
+  server_id: vps-mon-01
+  name: Grafana
+  kind: docker
+  container_id: ctr-mon-grafana
+  status: running
+  purpose: "Dashboards / дашборды"
+  ports:
+    - {proto: tcp, port: 3000, bind: "10.8.0.4", exposure: vpn, allowed_from: net-wg, purpose: "Grafana UI over VPN"}
+  depends_on: [svc-mon-prometheus]
+  reverse_proxy:
+    via: svc-edge-traefik
+    hostname: grafana.example.com
+    path: /
+    tls: "Let's Encrypt via edge + VPN-only ACL"
+  backup:
+    covered: true
+    method: "dashboards provisioned from git"
+    schedule: "on commit"
+  secrets_ref: "vault://vps/mon/grafana"
+
+- id: svc-mon-docker
+  server_id: vps-mon-01
+  name: Docker Engine
+  kind: systemd
+  unit: docker.service
+  status: running
+  purpose: "Container runtime for the monitoring stack / среда для мониторинга"
+  ports: []
+  depends_on: []
+  backup: {covered: false, method: "stateless runtime", schedule: n/a}
+
+- id: svc-mon-uptime
+  server_id: vps-mon-01
+  name: Uptime Kuma
+  kind: docker
+  container_id: ctr-mon-uptime
+  status: running
+  purpose: "External availability checks / проверка доступности"
+  ports:
+    - {proto: tcp, port: 3001, bind: "10.8.0.4", exposure: vpn, allowed_from: net-wg, purpose: "Uptime Kuma UI"}
+  depends_on: [svc-mon-docker]
+  backup:
+    covered: true
+    method: "volume snapshot to offsite S3"
+    schedule: daily
+  secrets_ref: "vault://vps/mon/uptime"
+
+- id: svc-mon-restic-server
+  server_id: vps-mon-01
+  name: restic REST server
+  kind: docker
+  container_id: ctr-mon-restic
+  status: running
+  purpose: "Receives encrypted backups from all hosts / приём бэкапов"
+  ports:
+    - {proto: tcp, port: 8000, bind: "10.8.0.4", exposure: vpn, allowed_from: net-wg, purpose: "restic REST endpoint over VPN"}
+  depends_on: [svc-mon-docker]
+  data_paths: [/srv/backup]
+  backup:
+    covered: true
+    method: "repository folder replicated to offsite S3"
+    schedule: "daily 04:00"
+  secrets_ref: "vault://vps/mon/restic"

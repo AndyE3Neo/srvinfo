@@ -18,6 +18,16 @@ INVENTORY = os.path.abspath(os.path.join(HERE, "..", "..", "inventory"))
 # The YAML loader is tested against the frozen sample fixture rather than the live
 # inventory, so its checks keep passing as the real inventory is filled in.
 FIXTURE = os.path.abspath(os.path.join(HERE, "..", "fixtures", "sample-inventory"))
+
+# The published repository ships the code and the fixtures but NOT the owner's
+# inventory: that tree is private data. Run there, the fixture lookup would raise
+# FileNotFoundError and look like a broken test instead of a test without data — so
+# say so and exit 0. The line is deliberately the same "SKIPPED" wording the suite
+# already uses elsewhere, so a CI log is unambiguous about what did not run.
+if not os.path.isdir(FIXTURE):
+    print(f"SKIPPED: no fixtures at {FIXTURE} (published checkout carries no data)")
+    sys.exit(0)
+
 FAILURES: list[str] = []
 CHECKS = 0
 

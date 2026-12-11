@@ -546,35 +546,45 @@ check_true("check_comparable: a real content change is NOT hidden",
 # And against the real tree: every committed page must match what the generator
 # produces for the real inventory, differences in the timestamp line aside. This is
 # what makes `run_all.py --check` meaningful rather than permanently red.
-_real_inv = Inventory(os.path.join(TOOLS, "..", "inventory"))
-_real = build_docs.DocBuilder(
-    _real_inv,
-    build_docs.load_audits(os.path.join(TOOLS, "..", "audit-raw", "parsed")),
-    os.path.join(TOOLS, "..")).build()
-_real_stale = []
-for _name, _content in _real["docs"].items():
-    _path = os.path.join(TOOLS, "..", "docs", _name)
-    if not os.path.isfile(_path):
-        _real_stale.append(f"{_name} (missing)")
-        continue
-    with open(_path, encoding="utf-8") as _fh:
-        if build_docs.check_comparable(_fh.read()) != build_docs.check_comparable(_content):
-            _real_stale.append(_name)
-check(f"the committed docs match the generator (timestamp aside): {_real_stale[:3]}",
-      _real_stale, [])
+#
+# The published repository has no inventory and no generated pages, so this block
+# only means something in the owner's working copy. Guard it rather than crashing:
+# `Inventory(<missing>)` raises InventoryError, which would abort the process before
+# a single result printed.
+_LIVE_DIR = os.path.join(TOOLS, "..")
+if not os.path.isdir(os.path.join(_LIVE_DIR, "inventory")):
+    print(f"SKIPPED: no live inventory at {_LIVE_DIR} "
+          f"(published checkout carries no data)")
+else:
+    _real_inv = Inventory(os.path.join(_LIVE_DIR, "inventory"))
+    _real = build_docs.DocBuilder(
+        _real_inv,
+        build_docs.load_audits(os.path.join(_LIVE_DIR, "audit-raw", "parsed")),
+        _LIVE_DIR).build()
+    _real_stale = []
+    for _name, _content in _real["docs"].items():
+        _path = os.path.join(_LIVE_DIR, "docs", _name)
+        if not os.path.isfile(_path):
+            _real_stale.append(f"{_name} (missing)")
+            continue
+        with open(_path, encoding="utf-8") as _fh:
+            if build_docs.check_comparable(_fh.read()) != build_docs.check_comparable(_content):
+                _real_stale.append(_name)
+    check(f"the committed docs match the generator (timestamp aside): {_real_stale[:3]}",
+          _real_stale, [])
 
-# The diagrams carry no timestamp, so they must match byte for byte.
-_real_diagram_stale = []
-for _name, _content in _real["diagrams"].items():
-    _path = os.path.join(TOOLS, "..", "diagrams", f"{_name}.mmd")
-    if not os.path.isfile(_path):
-        _real_diagram_stale.append(f"{_name} (missing)")
-        continue
-    with open(_path, encoding="utf-8") as _fh:
-        if _fh.read() != _content:
-            _real_diagram_stale.append(_name)
-check(f"the committed diagrams match the generator: {_real_diagram_stale[:3]}",
-      _real_diagram_stale, [])
+    # The diagrams carry no timestamp, so they must match byte for byte.
+    _real_diagram_stale = []
+    for _name, _content in _real["diagrams"].items():
+        _path = os.path.join(_LIVE_DIR, "diagrams", f"{_name}.mmd")
+        if not os.path.isfile(_path):
+            _real_diagram_stale.append(f"{_name} (missing)")
+            continue
+        with open(_path, encoding="utf-8") as _fh:
+            if _fh.read() != _content:
+                _real_diagram_stale.append(_name)
+    check(f"the committed diagrams match the generator: {_real_diagram_stale[:3]}",
+          _real_diagram_stale, [])
 
 
 

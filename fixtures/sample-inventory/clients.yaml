@@ -1,0 +1,72 @@
+# Clients / Клиенты — SAMPLE DATA
+
+- id: cli-laptop
+  name: "Admin laptop (ops)"
+  type: workstation
+  os: "Windows 11 + WSL2"
+  location: "office / home, dynamic IP"
+  access_via: vpn
+  connects_to: [link-ssh-bastion, link-wg-mesh-edge-app, svc-mon-grafana, vps-edge-01]
+  auth: "WireGuard key + SSH ed25519 with passphrase, MFA on the vault"
+  owner: Andy
+  secrets_ref: "vault://clients/laptop"
+  notes: "С него делаются все изменения и запускается audit.sh. / Where every change and audit run happens."
+
+- id: cli-phone
+  name: "Admin phone"
+  type: mobile
+  os: Android
+  location: mobile
+  access_via: vpn
+  connects_to: [vps-edge-01, svc-mon-uptime]
+  auth: "WireGuard key in the app + per-app VPN profile"
+  owner: Andy
+  secrets_ref: "vault://clients/phone"
+  notes: "Только чтение статусов, никаких админских действий. / Read-only status checks."
+
+- id: cli-ci-runner
+  name: "CI runner (Woodpecker agent)"
+  type: ci-runner
+  os: "container on vps-app-01"
+  location: vps-app-01
+  access_via: none
+  connects_to: [svc-app-web, ctr-app-db, link-backup-app-mon]
+  auth: "repository-scoped deploy key, no interactive login"
+  owner: Andy
+  secrets_ref: "vault://vps/app/ci"
+  notes: "Считается доверенным: имеет доступ к Docker-сокету. / Treated as trusted: docker socket access."
+
+- id: cli-public-web
+  name: "Public website visitors"
+  type: browser
+  os: any
+  location: internet
+  access_via: public
+  connects_to: [svc-edge-traefik, svc-app-web]
+  auth: "none (public content) or application login"
+  owner: n/a
+  notes: "Единственный по-настоящему недоверенный клиент. / The only genuinely untrusted client."
+
+- id: cli-ext-smtp
+  name: "Transactional mail provider"
+  type: external-service
+  os: n/a
+  location: internet
+  access_via: public
+  connects_to: [vps-edge-01]
+  auth: "API token stored in the vault, SPF/DKIM aligned"
+  owner: "provider + Andy"
+  secrets_ref: "vault://external/smtp"
+  notes: "Исходящая почта; входящих портов не требует. / Outbound mail only."
+
+- id: cli-net-office
+  name: "Office LAN 192.0.2.0/24"
+  type: network
+  os: n/a
+  location: office
+  access_via: vpn
+  connects_to: [vps-edge-01, svc-edge-dns, svc-mon-grafana]
+  auth: "WireGuard site-to-site (planned), currently per-device peers"
+  owner: Andy
+  secrets_ref: "vault://clients/office-lan"
+  notes: "Планируется site-to-site, сейчас — по одному peer на устройство. / Site-to-site is planned."

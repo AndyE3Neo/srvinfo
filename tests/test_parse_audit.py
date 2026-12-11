@@ -16,6 +16,15 @@ sys.path.insert(0, TOOLS)
 import parse_audit  # noqa: E402
 
 FIXTURES = os.path.join(TOOLS, "fixtures")
+
+# The published repository carries the code, not the sample audits. Without them
+# every check here would die on a missing file and read as a broken test rather than
+# as a test with no data. Skip explicitly; the exit status stays 0 because nothing
+# about the code is in doubt.
+if not os.path.isdir(FIXTURES):
+    print(f"SKIPPED: no fixtures at {FIXTURES} (published checkout carries no data)")
+    sys.exit(0)
+
 FAILURES: list[str] = []
 CHECKS = 0
 
@@ -922,7 +931,7 @@ check_true("hygiene: the parser is registered",
 # ================================================================ discovery
 # Audits must be found by CONTENT, wherever the operator put them, and the label
 # must come from inside the file. A capture dropped in the project root under a name
-# like "kdw.de.txt" is the same host as the copy in audit-raw/raw — it must not
+# like "host-a.de.txt" is the same host as the copy in audit-raw/raw — it must not
 # become two hosts, and it must not need renaming to be seen.
 
 import os as _os       # noqa: E402

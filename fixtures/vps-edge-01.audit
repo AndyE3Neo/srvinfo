@@ -1,0 +1,283 @@
+@@@AUDIT-META@@@
+collector_version=2.0.0
+label=vps-edge-01
+collected_at=2026-11-30T09:12:44Z
+collected_at_local=2026-11-30T10:12:44+0100
+run_as_uid=1000
+sudo_available=yes
+redacted=yes
+@@@END AUDIT-META@@@
+
+@@@SECTION system_info@@@
+ Static hostname: vps-edge-01
+       Icon name: computer-vm
+         Chassis: vm
+      Machine ID: 11111111111111111111111111111111
+         Boot ID: 22222222222222222222222222222222
+  Virtualization: kvm
+Operating System: Debian GNU/Linux 12 (bookworm)
+          Kernel: Linux 6.1.0-13-amd64
+    Architecture: x86-64
+@@@END system_info@@@
+
+@@@SECTION system_uptime@@@
+ 10:12:44 up 41 days,  3:22,  1 user,  load average: 0.14, 0.09, 0.08
+@@@END system_uptime@@@
+
+@@@SECTION cpu_info@@@
+Architecture:                            x86_64
+CPU(s):                                  4
+Model name:                              AMD EPYC 7763 64-Core Processor
+Thread(s) per core:                      1
+Core(s) per socket:                      4
+CPU max MHz:                             2445.4040
+Virtualization features:
+  Hypervisor vendor:                     KVM
+@@@END cpu_info@@@
+
+@@@SECTION memory_info@@@
+               total        used        free      shared  buff/cache   available
+Mem:           7.8Gi       2.1Gi       3.9Gi       118Mi       1.8Gi       5.2Gi
+Swap:          2.0Gi          0B       2.0Gi
+@@@END memory_info@@@
+
+@@@SECTION disk_usage@@@
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1        75G   28G   44G  40% /
+/dev/sdb1       147G   61G   79G  44% /srv
+@@@END disk_usage@@@
+
+@@@SECTION net_addresses@@@
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0             UP             203.0.113.10/32 2001:db8:1::10/64 fe80::1/64
+docker0          UP             172.17.0.1/16 fe80::42:acff:fe11:1/64
+wg0              UNKNOWN        10.8.0.1/24
+@@@END net_addresses@@@
+
+@@@SECTION net_routes@@@
+default via 203.0.113.1 dev eth0 proto static
+172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1
+10.8.0.0/24 dev wg0 proto kernel scope link src 10.8.0.1
+@@@END net_routes@@@
+
+@@@SECTION listening_ports@@@
+Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
+udp   UNCONN 0      0            0.0.0.0:51820      0.0.0.0:*     users:(("wg-quick",pid=912,fd=4))
+tcp   LISTEN 0      4096         0.0.0.0:22         0.0.0.0:*     users:(("sshd",pid=845,fd=3))
+tcp   LISTEN 0      4096         0.0.0.0:80         0.0.0.0:*     users:(("docker-proxy",pid=2211,fd=4))
+tcp   LISTEN 0      4096         0.0.0.0:443        0.0.0.0:*     users:(("docker-proxy",pid=2217,fd=4))
+tcp   LISTEN 0      128        127.0.0.1:8080       0.0.0.0:*     users:(("traefik",pid=2205,fd=9))
+tcp   LISTEN 0      256        10.8.0.1:53          0.0.0.0:*     users:(("unbound",pid=1103,fd=4))
+udp   UNCONN 0      0           10.8.0.1:53         0.0.0.0:*     users:(("unbound",pid=1103,fd=5))
+@@@END listening_ports@@@
+
+@@@SECTION established@@@
+tcp   ESTAB 0 0 10.8.0.1:22 10.8.0.10:51422 users:(("sshd",pid=15422,fd=3))
+tcp   ESTAB 0 0 10.8.0.1:22 10.8.0.2:43012 users:(("sshd",pid=15980,fd=3))
+tcp   ESTAB 0 0 10.8.0.1:51820 10.8.0.4:51820 users:(("wg-quick",pid=912,fd=4))
+@@@END established@@@
+
+@@@SECTION firewall@@@
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere
+80/tcp                     ALLOW IN    Anywhere
+443/tcp                    ALLOW IN    Anywhere
+51820/udp                  ALLOW IN    Anywhere
+Anywhere on wg0            ALLOW IN    Anywhere
+@@@END firewall@@@
+
+@@@SECTION systemd_running@@@
+  UNIT                        LOAD   ACTIVE SUB     DESCRIPTION
+  docker.service              loaded active running Docker Application Container Engine
+  fail2ban.service            loaded active running Fail2Ban Service
+  ssh.service                 loaded active running OpenBSD Secure Shell server
+  systemd-journald.service    loaded active running Journal Service
+  unbound.service             loaded active running Unbound DNS server
+  wg-quick@wg0.service        loaded active running WireGuard via wg-quick(8) for wg0
+@@@END systemd_running@@@
+
+@@@SECTION systemd_enabled@@@
+UNIT FILE                    STATE    PRESET
+docker.service               enabled  enabled
+fail2ban.service             enabled  enabled
+ssh.service                  enabled  enabled
+unbound.service              enabled  enabled
+wg-quick@wg0.service         enabled  enabled
+@@@END systemd_enabled@@@
+
+@@@SECTION docker_version@@@
+27.3.1
+@@@END docker_version@@@
+
+@@@SECTION docker_ps@@@
+NAMES      IMAGE                     STATUS          PORTS
+traefik    traefik:v3.1              Up 41 days      0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp
+@@@END docker_ps@@@
+
+@@@SECTION docker_images@@@
+REPOSITORY   TAG       IMAGE ID       CREATED       SIZE
+traefik      v3.1      a1b2c3d4e5f6   3 weeks ago   187MB
+@@@END docker_images@@@
+
+@@@SECTION docker_networks@@@
+NETWORK ID     NAME         DRIVER    SCOPE
+9f8e7d6c5b4a   bridge       bridge    local
+1a2b3c4d5e6f   edge-proxy   bridge    local
+@@@END docker_networks@@@
+
+@@@SECTION docker_inspect_summary@@@
+--- /traefik
+image=traefik:v3.1
+restart=unless-stopped
+networks=edge-proxy=172.19.0.2 
+mounts=/srv/traefik/acme.json:/acme.json:rw /srv/traefik/logs:/var/log/traefik:rw /var/run/docker.sock:/var/run/docker.sock:ro 
+health=yes
+status=running
+started=2026-10-20T06:31:02Z
+@@@END docker_inspect_summary@@@
+
+@@@SECTION docker_container_env_keys@@@
+--- traefik
+PATH
+TZ
+TRAEFIK_LOG_LEVEL
+CF_DNS_API_TOKEN
+ACME_EMAIL
+@@@END docker_container_env_keys@@@
+
+@@@SECTION docker_compose_files@@@
+/srv/traefik/docker-compose.yml
+@@@END docker_compose_files@@@
+
+@@@SECTION compose_secret_hygiene@@@
+--- file /srv/traefik/docker-compose.yml
+env_file=/srv/traefik/.env present=yes
+env_keys=CF_DNS_API_TOKEN,TRAEFIK_PASSWORD,
+secret_key=CF_DNS_API_TOKEN	ref=${CF_DNS_API_TOKEN}
+secret_key=TRAEFIK_PASSWORD	ref=none verdict=LITERAL len=18
+compose_files_scanned=1
+compose_secrets_literal=1
+compose_verdict=INSECURE
+@@@END compose_secret_hygiene@@@
+
+@@@SECTION cron_jobs@@@
+--- user crontab
+[no user crontab]
+--- system crontabs
+/etc/cron.d:
+total 12
+-rw-r--r-- 1 root root 201 Nov  2 08:14 certbot-renew
+--- cron entries (crontab files, secrets masked)
+17 3 * * * root /usr/bin/restic backup /etc /srv --repo rest:https://10.8.0.4:8000/edge
+@@@END cron_jobs@@@
+
+@@@SECTION installed_packages@@@
+apt
+certbot
+curl
+docker-ce
+fail2ban
+openssl
+restic
+ufw
+unbound
+wireguard-tools
+@@@END installed_packages@@@
+
+@@@SECTION users@@@
+--- login-capable users (no password hashes)
+root:0:/root:/bin/bash
+ops:1000:/home/ops:/bin/bash
+--- sudo group
+sudo:x:27:ops
+--- authorized_keys counts
+/root: 1 keys
+/home/ops: 2 keys
+@@@END users@@@
+
+@@@SECTION sshd_config@@@
+port 22
+permitrootlogin no
+passwordauthentication no
+pubkeyauthentication yes
+permitemptypasswords no
+kbdinteractiveauthentication no
+maxauthtries 3
+allowusers ops
+x11forwarding no
+@@@END sshd_config@@@
+
+@@@SECTION wireguard_status@@@
+interface: wg0
+  public key: aG9zdEVkZ2VQdWJsaWNLZXlFeGFtcGxlMDAwMDAwMDA=
+  private key: [REDACTED]
+  listening port: 51820
+
+peer: cGVlckFwcFB1YmxpY0tleUV4YW1wbGUwMDAwMDAwMDA=
+  endpoint: 203.0.113.20:51820
+  allowed ips: 10.8.0.2/32
+  latest handshake: 1 minute, 12 seconds ago
+  transfer: 4.21 GiB received, 9.08 GiB sent
+
+peer: cGVlckRiUHVibGljS2V5RXhhbXBsZTAwMDAwMDAwMDA=
+  endpoint: 203.0.113.30:51820
+  allowed ips: 10.8.0.3/32
+  latest handshake: 42 seconds ago
+  transfer: 2.10 GiB received, 1.44 GiB sent
+
+peer: cGVlck1vblB1YmxpY0tleUV4YW1wbGUwMDAwMDAwMDA=
+  endpoint: 203.0.113.40:51820
+  allowed ips: 10.8.0.4/32
+  latest handshake: 2 minutes, 3 seconds ago
+  transfer: 812 MiB received, 3.02 GiB sent
+
+peer: bGFwdG9wUHVibGljS2V5RXhhbXBsZTAwMDAwMDAwMDA=
+  allowed ips: 10.8.0.10/32, 192.0.2.0/24
+  latest handshake: 8 minutes ago
+  transfer: 121 MiB received, 340 MiB sent
+@@@END wireguard_status@@@
+
+@@@SECTION tls_certificates@@@
+/etc/letsencrypt/live/app.example.com/fullchain.pem | expires=Jan 15 09:22:11 2027 GMT | CN=app.example.com
+/etc/letsencrypt/live/grafana.example.com/fullchain.pem | expires=Jan 15 09:24:02 2027 GMT | CN=grafana.example.com
+/etc/letsencrypt/live/edge.example.com/fullchain.pem | expires=Jan 15 09:25:44 2027 GMT | CN=edge.example.com
+@@@END tls_certificates@@@
+
+@@@SECTION web_server_configs@@@
+--- /srv/traefik
+/srv/traefik/docker-compose.yml
+/srv/traefik/traefik.yml
+/srv/traefik/dynamic/app.yml
+/srv/traefik/dynamic/mon.yml
+--- nginx sites enabled
+[none]
+@@@END web_server_configs@@@
+
+@@@SECTION kernel_params@@@
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+net.ipv4.conf.all.rp_filter = 2
+net.core.somaxconn = 4096
+vm.swappiness = 10
+@@@END kernel_params@@@
+
+@@@SECTION recent_access@@@
+--- last logins
+ops      pts/0        10.8.0.10        Mon Nov 30 09:58   still logged in
+ops      pts/0        10.8.0.10        Sun Nov 29 18:04 - 19:22  (01:18)
+--- failed auth count (last 500 lines)
+0
+@@@END recent_access@@@
+
+@@@SUMMARY@@@
+failed_sections=1
+failed=systemd_failed
+skipped_sections=1
+skipped=apparmor_status(aa-status)
+@@@END SUMMARY@@@

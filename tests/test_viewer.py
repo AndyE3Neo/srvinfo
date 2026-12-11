@@ -37,6 +37,17 @@ CHECKS = 0
 DOCS = os.path.abspath(os.path.join(TOOLS, "..", "docs"))
 DIAGRAMS = os.path.abspath(os.path.join(TOOLS, "..", "diagrams"))
 
+# This suite is built around the REAL generated pages and diagrams: geometry is
+# measured on `topology.mmd`, routes are exercised against every committed page, and
+# several checks assert the widest label in the actual set fits. The published
+# repository ships the renderer but not the output, so there is nothing to measure.
+# Say that plainly and exit 0 — a FileNotFoundError here would look like a broken
+# renderer rather than a checkout without data.
+if not (os.path.isdir(DOCS) and os.path.isdir(DIAGRAMS)):
+    print(f"SKIPPED: no generated docs/diagrams under {TOOLS} "
+          f"(published checkout carries no data)")
+    sys.exit(0)
+
 
 def check(label, actual, expected):
     global CHECKS

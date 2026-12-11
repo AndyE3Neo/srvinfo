@@ -1,0 +1,171 @@
+@@@AUDIT-META@@@
+collector_version=2.0.0
+label=vps-app-01
+collected_at=2026-11-30T09:40:11Z
+collected_at_local=2026-11-30T10:40:11+0100
+run_as_uid=1000
+sudo_available=yes
+redacted=yes
+@@@END AUDIT-META@@@
+
+@@@SECTION system_info@@@
+ Static hostname: vps-app-01
+       Chassis: vm
+  Virtualization: kvm
+Operating System: Debian GNU/Linux 12 (bookworm)
+          Kernel: Linux 6.1.0-13-amd64
+    Architecture: x86-64
+@@@END system_info@@@
+
+@@@SECTION system_uptime@@@
+ 10:40:11 up 41 days,  3:50,  1 user,  load average: 0.42, 0.51, 0.47
+@@@END system_uptime@@@
+
+@@@SECTION cpu_info@@@
+Model name:                              AMD EPYC 7763 64-Core Processor
+CPU(s):                                  8
+@@@END cpu_info@@@
+
+@@@SECTION memory_info@@@
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       9.1Gi       1.2Gi       310Mi       5.4Gi       5.9Gi
+Swap:          2.0Gi       512Mi       1.5Gi
+@@@END memory_info@@@
+
+@@@SECTION disk_usage@@@
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1       157G  142G  7.6G  95% /
+@@@END disk_usage@@@
+
+@@@SECTION net_addresses@@@
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0             UP             203.0.113.20/32 fe80::2/64
+wg0              UNKNOWN        10.8.0.2/24
+br-app           UP             172.18.0.1/16
+@@@END net_addresses@@@
+
+@@@SECTION listening_ports@@@
+Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
+tcp   LISTEN 0      4096       0.0.0.0:22         0.0.0.0:*     users:(("sshd",pid=845,fd=3))
+tcp   LISTEN 0      4096       0.0.0.0:9090       0.0.0.0:*     users:(("node_exporter",pid=991,fd=3))
+tcp   LISTEN 0      128        172.18.0.2:5678    0.0.0.0:*     users:(("docker-proxy",pid=3311,fd=4))
+@@@END listening_ports@@@
+
+@@@SECTION firewall@@@
+--- ufw
+Status: inactive
+--- nftables
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		tcp dport 22 accept
+		tcp dport 9100 accept
+	}
+}
+@@@END firewall@@@
+
+@@@SECTION systemd_running@@@
+  UNIT                        LOAD   ACTIVE SUB     DESCRIPTION
+  docker.service              loaded active running Docker Application Container Engine
+  node_exporter.service       loaded active running Prometheus Node Exporter
+  ssh.service                 loaded active running OpenBSD Secure Shell server
+  systemd-journald.service    loaded active running Journal Service
+@@@END systemd_running@@@
+
+@@@SECTION docker_ps@@@
+NAMES      IMAGE                              STATUS          PORTS
+app-web    n8nio/n8n:1.64                    Up 5 days       172.18.0.2:5678->5678/tcp
+app-db     postgres:16.4-alpine               Up 5 days       5432/tcp
+ci-runner  woodpeckerci/woodpecker-agent:2.7  Up 5 days
+watchtower containrrr/watchtower:1.7          Up 5 days
+@@@END docker_ps@@@
+
+@@@SECTION docker_networks@@@
+NETWORK ID     NAME           DRIVER    SCOPE
+9f8e7d6c5b4a   bridge         bridge    local
+1a2b3c4d5e6f   app-internal   bridge    local
+@@@END docker_networks@@@
+
+@@@SECTION docker_inspect_summary@@@
+--- /app-web
+image=n8nio/n8n:1.64
+restart=unless-stopped
+networks=app-internal=172.18.0.2 
+mounts=/srv/app/data:/home/node/.n8n:rw /srv/app/logs:/logs:rw 
+health=yes
+status=running
+--- /app-db
+image=postgres:16.4-alpine
+restart=always
+networks=app-internal=172.18.0.3 
+mounts=/srv/app/pgdata:/var/lib/postgresql/data:rw 
+health=yes
+status=running
+--- /ci-runner
+image=woodpeckerci/woodpecker-agent:2.7
+restart=unless-stopped
+networks=app-internal=172.18.0.4 
+mounts=/var/run/docker.sock:/var/run/docker.sock:rw 
+health=none
+status=running
+--- /watchtower
+image=containrrr/watchtower:1.7
+restart=unless-stopped
+networks=app-internal=172.18.0.5 
+mounts=/var/run/docker.sock:/var/run/docker.sock:rw 
+health=none
+status=running
+@@@END docker_inspect_summary@@@
+
+@@@SECTION cron_jobs@@@
+--- user crontab
+[no user crontab]
+@@@END cron_jobs@@@
+
+@@@SECTION installed_packages@@@
+docker-ce
+restic
+tmux
+@@@END installed_packages@@@
+
+@@@SECTION users@@@
+--- login-capable users (no password hashes)
+root:0:/root:/bin/bash
+ops:1000:/home/ops:/bin/bash
+--- sudo group
+sudo:x:27:ops
+--- authorized_keys counts
+/home/ops: 2 keys
+@@@END users@@@
+
+@@@SECTION sshd_config@@@
+port 22
+permitrootlogin no
+passwordauthentication yes
+pubkeyauthentication yes
+maxauthtries 6
+@@@END sshd_config@@@
+
+@@@SECTION wireguard_status@@@
+interface: wg0
+  public key: YXBwUHVibGljS2V5RXhhbXBsZTAwMDAwMDAwMDAwMDA=
+  private key: [REDACTED]
+  listening port: 51820
+
+peer: ZWRnZVB1YmxpY0tleUV4YW1wbGUwMDAwMDAwMDAwMDA=
+  endpoint: 203.0.113.10:51820
+  allowed ips: 10.8.0.1/32
+  latest handshake: 1 minute ago
+@@@END wireguard_status@@@
+
+@@@SECTION recent_access@@@
+--- last logins
+ops      pts/0        10.8.0.10        Mon Nov 30 09:58   still logged in
+@@@END recent_access@@@
+
+@@@SUMMARY@@@
+failed_sections=0
+skipped_sections=2
+skipped=apparmor_status(aa-status)
+skipped=selinux_status(getenforce)
+@@@END SUMMARY@@@

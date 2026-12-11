@@ -1,0 +1,56 @@
+# Domains and TLS / Домены и сертификаты — SAMPLE DATA
+
+- domain: app.example.com
+  registrar: "Namecheap (sample)"
+  dns_provider: "Cloudflare (sample, DNS only for this name)"
+  resolves_to: vps-edge-01
+  records:
+    - {type: A,    name: app,    value: 203.0.113.10}
+    - {type: AAAA, name: app,    value: "2001:db8:1::10"}
+  tls:
+    issuer: "Let's Encrypt"
+    expires: 2027-01-15
+    auto_renew: true
+    method: "HTTP-01 through Traefik"
+  notes: "Единственное имя, доступное из интернета без VPN. / The only name reachable without VPN."
+
+- domain: grafana.example.com
+  registrar: "Namecheap (sample)"
+  dns_provider: Cloudflare
+  resolves_to: vps-edge-01
+  records:
+    - {type: A, name: grafana, value: 203.0.113.10}
+  tls:
+    issuer: "Let's Encrypt"
+    expires: 2027-01-15
+    auto_renew: true
+    method: "HTTP-01 + source-IP ACL at the proxy"
+  notes: "Резолвится публично, но ACL пускает только 10.8.0.0/24. / Public name, VPN-only access."
+
+- domain: edge.example.com
+  registrar: "Namecheap (sample)"
+  dns_provider: Cloudflare
+  resolves_to: vps-edge-01
+  records:
+    - {type: A, name: edge, value: 203.0.113.10}
+  tls:
+    issuer: "Let's Encrypt"
+    expires: 2027-01-15
+    auto_renew: true
+    method: "DNS-01"
+  notes: "Имя для VPN-эндпоинта, используется в конфигах клиентов. / VPN endpoint name."
+
+- domain: example.com
+  registrar: "Namecheap (sample)"
+  dns_provider: Cloudflare
+  resolves_to: vps-edge-01
+  records:
+    - {type: MX,  name: "@",   value: "10 mx1.provider.example"}
+    - {type: TXT, name: "@",   value: "v=spf1 include:provider.example -all"}
+    - {type: TXT, name: "_dmarc", value: "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"}
+  tls:
+    issuer: n/a
+    expires: null
+    auto_renew: false
+    method: "no A record: mail is outbound-only via provider"
+  notes: "Зона без веб-хостинга; A-записи нет специально. / No A record by design."

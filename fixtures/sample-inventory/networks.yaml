@@ -1,0 +1,73 @@
+# Networks and address plans / Сети и планы адресации — SAMPLE DATA
+
+- id: net-public
+  name: "Public internet"
+  cidr: 0.0.0.0/0
+  purpose: public
+  gateway: "provider"
+  dns: [9.9.9.9, 149.112.112.112]
+  members:
+    - {ref: vps-edge-01, ip: 203.0.113.10}
+    - {ref: vps-app-01, ip: 203.0.113.20}
+    - {ref: vps-db-01, ip: 203.0.113.30}
+    - {ref: vps-mon-01, ip: 203.0.113.40}
+  notes: "Наружу открыты только edge 80/443/51820; остальные хосты не публикуют портов. / Only the edge publishes ports."
+
+- id: net-wg
+  name: "WireGuard management network"
+  cidr: 10.8.0.0/24
+  purpose: wireguard
+  gateway: 10.8.0.1
+  dns: [10.8.0.1]
+  members:
+    - {ref: vps-edge-01, ip: 10.8.0.1}
+    - {ref: vps-app-01, ip: 10.8.0.2}
+    - {ref: vps-db-01, ip: 10.8.0.3}
+    - {ref: vps-mon-01, ip: 10.8.0.4}
+    - {ref: cli-laptop, ip: 10.8.0.10}
+    - {ref: cli-phone, ip: 10.8.0.11}
+    - {ref: cli-net-office, ip: 10.8.0.20}
+  notes: |
+    Плоская сеть на 254 адреса — специально, чтобы не усложнять. Если клиентов
+    станет больше 30, делить на 10.8.0.0/25 (серверы) и 10.8.0.128/25 (клиенты).
+    Flat on purpose; split when clients exceed ~30.
+
+- id: net-docker-default
+  name: "Docker default bridge (edge)"
+  cidr: 172.17.0.0/16
+  purpose: docker-bridge
+  gateway: 172.17.0.1
+  members:
+    - {ref: vps-edge-01, ip: 172.17.0.1}
+  notes: "Используется только для контейнеров, которым не нужна сеть edge-proxy. / Only for containers outside edge-proxy."
+
+- id: net-docker-app
+  name: "Application bridge (app host)"
+  cidr: 172.18.0.0/16
+  purpose: docker-bridge
+  gateway: 172.18.0.1
+  members:
+    - {ref: vps-app-01, ip: 172.18.0.1}
+    - {ref: ctr-app-web, ip: 172.18.0.2}
+    - {ref: ctr-app-db, ip: 172.18.0.3}
+  notes: "Совпадает по диапазону с 172.17.0.0/16 только по префиксу — пересечения нет. / No overlap with 172.17.0.0/16."
+
+- id: net-office
+  name: "Office LAN"
+  cidr: 192.0.2.0/24
+  purpose: management
+  gateway: 192.0.2.1
+  dns: [192.0.2.53, 10.8.0.1]
+  members:
+    - {ref: cli-laptop, ip: 192.0.2.50}
+    - {ref: cli-net-office, ip: 192.0.2.0}
+  notes: "Наружу через NAT; в VPN попадает как клиент. / NATed; joins the VPN as a client."
+
+- id: net-backup-offsite
+  name: "Offsite object storage (S3)"
+  cidr: 198.51.100.0/24
+  purpose: backup
+  gateway: "provider"
+  members:
+    - {ref: vps-mon-01, ip: 198.51.100.7}
+  notes: "Копия бэкапов у другого провайдера — защита от потери аккаунта. / Second provider to survive account loss."
