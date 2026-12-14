@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  secure_backup.sh — encrypt locally, then upload to S3 (Timeweb Cloud)
-#  Версия / Version: 1.7.0
+#  Версия / Version: 1.7.1
 #
 #  ЗАЧЕМ / WHY
 #    Раньше файлы уезжали по ОТКРЫТОМУ FTP. Хранилище теперь — S3 по HTTPS, но
@@ -51,7 +51,7 @@
 # ==============================================================================
 set -uo pipefail
 
-VERSION="1.7.0"
+VERSION="1.7.1"
 
 # НАСТРОЙКИ НЕ ХРАНЯТСЯ ЗДЕСЬ. Этот файл лежит в ПУБЛИЧНОМ репозитории, поэтому
 # в нём нет ни адреса хранилища, ни логина, ни пароля, ни имён хостов владельца.
@@ -309,6 +309,19 @@ read_conf() {
     case "$key" in ''|\#*) continue ;; esac
     key="$(printf '%s' "$key" | tr -d '[:space:]')"
     value="$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    # Имена ключей нечувствительны к регистру: S3_BUCKET и s3_bucket — одно и
+    # то же. Python-читалка (fetch_backup.py) приводит ключ к нижнему регистру,
+    # поэтому без этого тот же самый файл настроек работал бы у оператора и
+    # отказывал на хосте. Сообщение при этом было бы вводящим в заблуждение:
+    # «не найдено s3_bucket» при строке S3_BUCKET прямо перед глазами.
+    #
+    # Key names are case-insensitive, matching fetch_backup.py. Without this, a
+    # conf written with uppercase names — the form used by the operator file —
+    # is accepted by the fetcher and rejected by the host, with a message that
+    # claims the key is missing while the operator is looking straight at it.
+    case "$key" in
+      *[A-Z]*) key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')" ;;
+    esac
     case "$key" in
       s3_bucket|bucket)         S3_BUCKET="$value" ;;
       s3_endpoint|endpoint)     S3_ENDPOINT="$value" ;;
@@ -326,9 +339,14 @@ read_conf() {
   S3_ACCESS_KEY="${BACKUP_S3_ACCESS_KEY:-$S3_ACCESS_KEY}"
   S3_SECRET_KEY="${BACKUP_S3_SECRET_KEY:-$S3_SECRET_KEY}"
 
-  [ -n "$S3_BUCKET" ]     || die "в $CONF_FILE не найдено s3_bucket="
-  [ -n "$S3_ACCESS_KEY" ] || die "в $CONF_FILE не найдено s3_access_key="
-  [ -n "$S3_SECRET_KEY" ] || die "в $CONF_FILE не найдено s3_secret_key="
+  # Подсказки намеренно повторяют формат из примера в шапке файла: оператор
+  # видит ту же самую строку, что и в документации.
+  [ -n "$S3_BUCKET" ]     || die "в $CONF_FILE нет значения для ключа s3_bucket
+  Формат строки — как в примере выше, регистр букв в имени ключа не важен."
+  [ -n "$S3_ACCESS_KEY" ] || die "в $CONF_FILE нет значения для ключа s3_access_key
+  Формат строки — как в примере выше, регистр букв в имени ключа не важен."
+  [ -n "$S3_SECRET_KEY" ] || die "в $CONF_FILE нет значения для ключа s3_secret_key
+  Формат строки — как в примере выше, регистр букв в имени ключа не важен."
   # Адрес и регион имеют значения по умолчанию (Timeweb Cloud), но подпись их
   # использует, поэтому пустыми они остаться не могут.
   [ -n "$S3_ENDPOINT" ]   || S3_ENDPOINT="$S3_ENDPOINT_DEFAULT"

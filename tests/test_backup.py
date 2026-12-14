@@ -26,6 +26,7 @@ Run:  python tools/tests/test_backup.py
 
 from __future__ import annotations
 
+
 import glob
 import io
 import os
@@ -584,6 +585,119 @@ if help_text:
           undocumented, [])
     check_true("the help shows a working --what example",
                '--what etc-wireguard' in doc)
+
+
+# ================================================ the conf file is case-insensitive
+# THE BUG THIS PREVENTS: the same ~/.vps-backup.conf was accepted by one tool and
+# rejected by the other. fetch_backup.py lowercases every key before matching;
+# secure_backup.sh called `tr -d '[:space:]'` only, so `S3_BUCKET=` never matched the
+# arm for `s3_bucket`. The operator writes the file in the uppercase style, so the
+# first backup on a host died with
+#
+#     в /etc/vps-backup.conf не найдено s3_bucket=
+#
+# while the line `S3_BUCKET=...` sat in the file he was looking at. The message named
+# the wrong cause.
+#
+# bash cannot run here (WSL stub), so the shell parser is MODELLED: the arms and the
+# normalisation step are extracted from the script and replayed over six conf
+# layouts. If the two implementations drift again, this fails instead of a host.
+_conf = re.search(r"read_conf\(\) \{(.*?)\n\s*done < \"\$CONF_FILE\"", SOURCE, re.S)
+check_true("read_conf body is extractable for modelling", _conf is not None)
+if _conf:
+    _body = _conf.group(1)
+    # The literal is `tr '[:upper:]' '[:lower:]'` — the bracket group is `[:upper:]`,
+    # with the colon INSIDE. Asserting on `[upper:]` failed against a correct script.
+    check_true("the shell lowercases the key before matching an arm",
+               "[:upper:]" in _body and "[:lower:]" in _body)
+    check_true("the lowercasing is guarded by an uppercase-letter test",
+               re.search(r'\*\[A-Z\]\*\)\s+key="', _body) is not None)
+    check_true("the fetch tool still lowercases the key",
+               "conf[key.strip().lower()]" in FETCH_SRC)
+
+    # Digits are allowed in the name: S3_BUCKET contains one, and a [A-Z_]+ class
+    # silently matched only PUBKEY, making every S3 assertion below vacuous.
+    _arms = {}
+    for _m in re.finditer(r"^\s{2,}([a-z0-9_|]+)\)\s+([A-Z][A-Z0-9_]*)=", _body, re.M):
+        for _alias in _m.group(1).split("|"):
+            _arms[_alias] = _m.group(2)
+    check_true("the S3 arms are extracted (bucket, endpoint, region, keys)",
+               all(k in _arms for k in
+                   ("s3_bucket", "s3_endpoint", "s3_region", "s3_access_key")))
+    # The arm list must cover EVERY key the script dies about, or a name could be
+    # documented and still unresolvable.
+    for _required_key in ("s3_bucket", "s3_access_key", "s3_secret_key"):
+        check_true(f"an arm exists for {_required_key}", _required_key in _arms)
+
+    def shell_read_conf(lines):
+        """Replay read_conf(): drop whitespace, lowercase, then match an arm.
+
+        Mirrors the shell exactly, including the guard: only a key containing an
+        uppercase letter is lowered. A model that lowercases unconditionally would
+        still pass the six layouts below but stop representing the script.
+        """
+        values = {}
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, _, value = stripped.partition("=")
+            key = "".join(ch for ch in key if not ch.isspace())
+            if any(ch.isupper() for ch in key):      # case "$key" in *[A-Z]*)
+                key = key.lower()                     # tr '[:upper:]' '[:lower:]'
+            value = value.strip()
+            target = _arms.get(key)
+            if target:
+                values[target] = value
+        return values
+
+    REQUIRED = ["S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY"]
+    LAYOUTS = {
+        "lowercase": ["s3_bucket=abc", "s3_access_key=ak", "s3_secret_key=sk"],
+        "uppercase": ["S3_BUCKET=abc", "S3_ACCESS_KEY=ak", "S3_SECRET_KEY=sk"],
+        "mixed": ["S3_Bucket=abc", "S3_Access_Key=ak", "s3_SECRET_key=sk"],
+        "short aliases": ["bucket=abc", "access_key=ak", "secret_key=sk"],
+        "padded": ["  S3_BUCKET = abc  ", " S3_ACCESS_KEY= ak ", "s3_secret_key =sk"],
+        "comments and blanks": ["# from the panel", "",
+                                "S3_BUCKET=abc",
+                                "  # indented note",
+                                "S3_ACCESS_KEY=ak", "S3_SECRET_KEY=sk"],
+    }
+    for name, lines in LAYOUTS.items():
+        got = shell_read_conf(lines)
+        missing = [k for k in REQUIRED if k not in got]
+        check(f"conf layout {name!r} yields every required key", missing, [])
+    check("a padded value is trimmed, not mangled",
+          shell_read_conf(["S3_BUCKET =   real-value  "]).get("S3_BUCKET"),
+          "real-value")
+    # partition("=") keeps everything after the FIRST separator, so a secret that
+    # happens to contain '=' survives.
+    check("a value containing '=' keeps its tail",
+          shell_read_conf(["S3_SECRET_KEY=ab=cd"]).get("S3_SECRET_KEY"), "ab=cd")
+
+    # NEGATIVE PROOF: the model above is only worth having if it reproduces the
+    # original failure. Replay the OLD parser (whitespace stripped, no lowercasing)
+    # on the uppercase layout the operator actually writes, and require it to lose
+    # the keys. Without this, a model that agrees with a broken script would pass
+    # every check above while the host still rejected the file.
+    def old_read_conf(lines):
+        values = {}
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, _, value = stripped.partition("=")
+            key = "".join(ch for ch in key if not ch.isspace())   # no lowering
+            target = _arms.get(key)
+            if target:
+                values[target] = value.strip()
+        return values
+
+    _old = old_read_conf(LAYOUTS["uppercase"])
+    check("the pre-fix parser loses every uppercase key (this is the bug)",
+          sorted(_old), [])
+    check_true("the fixed parser recovers them",
+               all(k in shell_read_conf(LAYOUTS["uppercase"]) for k in REQUIRED))
 
 
 # ==================================================== presets
@@ -1171,3 +1285,5 @@ if FAILURES:
     sys.exit(1)
 
 print(f"ALL BACKUP TESTS PASSED ({CHECKS} checks)")
+
+

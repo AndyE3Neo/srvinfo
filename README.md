@@ -87,7 +87,9 @@ test -r /etc/vps-backup.pub && echo "public key: OK" || echo "public key: MISSIN
 
 Create the settings file once per host, replacing the placeholders with the real
 values. The file is `600` before anything is written into it, so the keys are never
-readable by another user even for a moment:
+readable by another user even for a moment. Key names are read case-insensitively,
+so `S3_BUCKET=` and `s3_bucket=` mean the same thing — the host and the operator's
+fetcher accept the same file:
 
 ```bash
 install -m 600 /dev/null /etc/vps-backup.conf
