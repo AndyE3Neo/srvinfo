@@ -107,6 +107,14 @@ redact() {
       sub(/[:=].*/, "= [REDACTED-AWG-PARAM]"); print; next
     }
 
+    # AmneziaWG 2.0 prints more fingerprint fields: the header protection key
+    # (base64), the padding range, and two switches. They are NOT keys in the
+    # key= sense the earlier rules cover, and they do not sit on a single token,
+    # so their names are matched here. Collect.sh carries the same rule.
+    /^[[:space:]]*(header[[:space:]]+protection[[:space:]]+key|content[[:space:]]+padding[[:space:]]+addition|random[[:space:]]+trailers|disable[[:space:]]+cookies)[[:space:]]*[:=]/ {
+      sub(/[:=].*/, "= [REDACTED-AWG-PARAM]"); print; next
+    }
+
     {
       line = $0
 

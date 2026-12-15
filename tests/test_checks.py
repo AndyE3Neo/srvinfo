@@ -179,6 +179,15 @@ SECRET_CASES = [
     ("amneziawg inline json", '{"jc": 3, "jmin": 10, "jmax": 20}\n'),
     ("amneziawg inline flow yaml", "{jc: 3, jmin: 10, s1: 12}\n"),
     ("amneziawg single-quoted key", "{'s1': 12}\n"),
+    # AmneziaWG 2.0 adds four more fingerprint fields. The header protection key is
+    # base64, not a number; the padding is a range; the switches are off/on. A
+    # numeric-only rule missed all four, and the capture from a real host carried
+    # them through redaction. The value below is synthetic, not a real key.
+    ("amneziawg 2.0 header protection key",
+     "  header protection key: AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKKK=\n"),
+    ("amneziawg 2.0 content padding", "  content padding addition: 32-128\n"),
+    ("amneziawg 2.0 random trailers", "  random trailers: off\n"),
+    ("amneziawg 2.0 disable cookies", "  disable cookies: off\n"),
     # An EMPTY private key field is a placeholder too, but a real base64 value in
     # the same field must still be an error — the placeholder rule must not become
     # a blanket exemption for the word "private key".
@@ -229,6 +238,15 @@ CLEAN_CASES = [
     # An empty value is a stripped field, not a fingerprint: `s1 =` with nothing
     # after it must not fire, or the collector's own placeholder becomes an error.
     ("parameter with an empty value", "  s1:\n  h2 =\n"),
+    # The new AmneziaWG 2.0 fields follow the same rule: a redacted/placeholder
+    # value is not a finding.
+    ("redacted awg 2.0 header protection key",
+     "  header protection key: [REDACTED-AWG-PARAM]\n"),
+    ("redacted awg 2.0 padding",
+     "  content padding addition: [REDACTED-AWG-PARAM]\n"),
+    ("redacted awg 2.0 switches",
+     "  random trailers: [REDACTED-AWG-PARAM]\n  disable cookies: [REDACTED-AWG-PARAM]\n"),
+    ("empty awg 2.0 fields", "  header protection key:\n  random trailers:\n"),
 ]
 
 for label, content in CLEAN_CASES:

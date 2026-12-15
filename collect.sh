@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 #  collect.sh — VPS documentation collector / сборщик данных для документации
-#  Version: 2.5.0
+#  Version: 2.6.0
 #
 #  Derived from AndyE3Neo/srvinfo audit.sh (same information backbone), with:
 #    * structured section markers      -> machine-parseable output
@@ -35,7 +35,7 @@
 # ==============================================================================
 set -o pipefail
 
-VERSION="2.5.0"
+VERSION="2.6.0"
 LABEL=""
 OUTFILE=""
 REDACT=1
@@ -500,8 +500,10 @@ fi
 
 # AmneziaWG is a separate binary: `wg show` returns NOTHING for an AmneziaWG
 # interface, which once made a hub look like it had no peers at all. The
-# obfuscation parameters it prints (jc/jmin/jmax/s1-s4/h1-h4, i1-i5) are stripped by
-# the redactor below, because the set of them is the tunnel fingerprint.
+# obfuscation parameters it prints (jc/jmin/jmax/s1-s4/h1-h4, i1-i5, and the
+# 2.0 fields header protection key / content padding addition / random trailers /
+# disable cookies) are stripped by the redactor below, because the set of them
+# is the tunnel fingerprint.
 if have awg; then
   run awg_status awg show all
   run awg_configs sh -c 'ls -la /etc/wireguard/ 2>/dev/null || echo "[no /etc/wireguard]"'
@@ -637,6 +639,15 @@ redact() {
     # fingerprint of the tunnel: a DPI system holding these values can recognise the
     # connection and the obfuscation stops working. Must be stripped before commit.
     /^[[:space:]]*(jc|jmin|jmax|junk|s1|s2|s3|s4|h1|h2|h3|h4|i1|i2|i3|i4|i5)[[:space:]]*[:=]/ {
+      sub(/[:=].*/, "= [REDACTED-AWG-PARAM]"); print; next
+    }
+
+    # AmneziaWG 2.0 prints more fingerprint fields: the header protection key
+    # (base64), the padding range, and two switches. They are NOT keys in the
+    # key= sense the earlier rules cover, and they do not sit on a single token,
+    # so their names are matched here. A DPI system holding these can recognise
+    # the connection and the obfuscation stops working.
+    /^[[:space:]]*(header[[:space:]]+protection[[:space:]]+key|content[[:space:]]+padding[[:space:]]+addition|random[[:space:]]+trailers|disable[[:space:]]+cookies)[[:space:]]*[:=]/ {
       sub(/[:=].*/, "= [REDACTED-AWG-PARAM]"); print; next
     }
 
@@ -778,7 +789,8 @@ redact() {
       -e 's/("(password|passwd|secret|token|api_key|apikey|private_key)"[[:space:]]*:[[:space:]]*")[^"]*/\1[REDACTED]/gI' \
       -e 's/((PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY)=)[^[:space:]]*/\1[REDACTED]/gI' \
       -e 's/(^|[^[:alnum:]_])(KEY=)[^[:space:]]*/\1\2[REDACTED]/g' \
-      -e 's/(^|[^[:alnum:]_])("?)(jc|jmin|jmax|junk|s[1-4]|h[1-4]|i[1-5])"?([[:space:]]*[:=][[:space:]]*)[^[:space:],}"]+/\1\2\3\4[REDACTED-AWG-PARAM]/g'
+      -e 's/(^|[^[:alnum:]_])("?)(jc|jmin|jmax|junk|s[1-4]|h[1-4]|i[1-5])"?([[:space:]]*[:=][[:space:]]*)[^[:space:],}"]+/\1\2\3\4[REDACTED-AWG-PARAM]/g' \
+      -e 's/(^|[^[:alnum:]_])("?)(header protection key|content padding addition|random trailers|disable cookies)"?([[:space:]]*[:=][[:space:]]*)[^[:space:],}"]+/\1\2\3\4[REDACTED-AWG-PARAM]/gI'
 }
 
 # ПОЧЕМУ ПОСЛЕДНИЕ ДВА ПРАВИЛА.

@@ -233,6 +233,16 @@ SECRET_RULES = [
 for label, pattern in SECRET_RULES:
     check_true(f"redaction covers: {label}", re.search(pattern, REDACT) is not None)
 
+# AmneziaWG 2.0 adds four more fingerprint fields. They are printed by `awg show`
+# and passed collect.sh 2.5.0 untouched: the old rule only named the numeric
+# parameters (jc/jmin/...). Assert the fixed rule covers them.
+for _field in ("header[[:space:]]+protection[[:space:]]+key",
+               "content[[:space:]]+padding[[:space:]]+addition",
+               "random[[:space:]]+trailers",
+               "disable[[:space:]]+cookies"):
+    check_true(f"redaction covers AmneziaWG 2.0 field: {_field}",
+               _field in REDACT)
+
 # The secret-name rule must not match its own comment text in a way that would make
 # every line be rewritten; verify it is anchored to a key=value shape.
 check_true("secret-name rule looks for a value",

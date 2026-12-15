@@ -69,6 +69,21 @@ AWG_PARAM_RE = re.compile(
     re.I | re.M,
 )
 
+# AmneziaWG 2.0 fields. `awg show` also prints the header protection key (base64),
+# the content padding range and two switches. The set is the same kind of tunnel
+# fingerprint as jc/jmin and must not be committed either. Values differ in shape
+# from the numeric parameters above: the header key is base64, the padding is a
+# range like `32-128`, the switches are `off`/`on`. A value in any of those shapes
+# is what we flag; an empty field (stripped) is not.
+AWG_EXTRA_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(header protection key|content padding addition|"
+    r"random trailers|disable cookies)[ \t]*[:=][ \t]*"
+    r"(?!\[REDACTED[^\]]*\]|REDACTED\b)"
+    r"\S",
+    re.I | re.M,
+)
+
+
 # Rules are ordered: the first match on a line wins, so the most specific and the
 # most dangerous patterns come first.
 RULES = [
@@ -85,6 +100,8 @@ RULES = [
     # --- AmneziaWG obfuscation fingerprint: fatal, because it defeats the obfuscation
     (AWG_PARAM_RE, "error",
      "AmneziaWG obfuscation parameter (reveals the tunnel fingerprint)"),
+    (AWG_EXTRA_RE, "error",
+     "AmneziaWG 2.0 obfuscation parameter (reveals the tunnel fingerprint)"),
 
     # --- cloud / API credentials
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "error", "AWS access key id"),
