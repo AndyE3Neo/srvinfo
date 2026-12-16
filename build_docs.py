@@ -53,10 +53,10 @@ STATUS_BANNER = {
                "> **This is placeholder data describing an example fleet.** Set\n"
                "> `data_status: verified` in `inventory/meta.yaml` once the inventory is real."),
     "partial": ("> [!NOTE]\n"
-                "> **Данные неполные / PARTIAL DATA.** Часть парка ещё не описана или не\n"
-                "> проверена аудитом. Смотрите [покрытие аудитом](audit-coverage.md).\n"
+                "> **Данные неполные / PARTIAL DATA.** Не всё в инвентаре подтверждено\n"
+                "> свежим аудитом. Смотрите [покрытие аудитом](audit-coverage.md).\n"
                 ">\n"
-                "> **Some hosts are not yet audited or described.**"),
+                "> **Not everything in the inventory is confirmed by a fresh audit.**"),
     "verified": ("> [!TIP]\n"
                  "> **Данные подтверждены аудитом / VERIFIED against audit output.**"),
 }

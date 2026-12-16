@@ -1211,6 +1211,7 @@ def parse_compose_secret_hygiene(lines) -> dict:
     literal = 0
     variable = 0
     placeholder = 0
+    nested = 0
     missing_env = []
     for line in lines:
         stripped = line.strip()
@@ -1243,9 +1244,20 @@ def parse_compose_secret_hygiene(lines) -> dict:
             verdict_match = re.search(r"verdict=(\S+)", rest)
             len_match = re.search(r"\blen=(\d+)", rest)
             ref = ref_match.group(1) if ref_match else ""
+            if not verdict_match and ref == "nested-or-empty":
+                # `KEY:` with the value on the following YAML lines. The collector
+                # has no inline value to inspect, so this is NOT a literal. Counting
+                # it as one turned every block key whose NAME contains "secret" or
+                # "auth" (`secrets:`, `traefik_forward_auth:`) into a hardcoded
+                # secret — the coverage page said INSECURE with four "literals"
+                # whose value length was shown as "—" on two clean hosts. The
+                # collector's own summary already excludes empty values, so the
+                # parser was the outlier.
+                nested += 1
+                verdict = "nested"
             # A value is a variable reference when it starts with `$`; that is the
             # only case where the collector echoes it back.
-            if verdict_match:
+            elif verdict_match:
                 # The collector writes the verdict as `LITERAL` in capitals (it is a
                 # flag in the report) while the other values are lowercase. Normalise
                 # so the counting below cannot miss one spelling.
@@ -1281,10 +1293,11 @@ def parse_compose_secret_hygiene(lines) -> dict:
     return {
         "files": files,
         "file_count": len(files),
-        "secrets_total": literal + variable + placeholder,
+        "secrets_total": literal + variable + placeholder + nested,
         "secrets_literal": literal,
         "secrets_variable": variable,
         "secrets_placeholder": placeholder,
+        "secrets_nested": nested,
         "files_missing_env": missing_env,
         "secure": literal == 0,
     }
@@ -1463,13 +1476,21 @@ def build_facts(sections: dict) -> dict:
     docker_ps = sections.get("docker_ps")
     containers = None
     networks = None
-    if docker_ps is not None:
+    # A host where Docker is NOT INSTALLED still emits the `docker_ps` section, with
+    # the single marker line `[docker not installed]` inside it. Parsing that yields
+    # zero containers — indistinguishable from "Docker runs here with no containers",
+    # so the coverage page printed "containers: 0" for a host that has no Docker at
+    # all (verified against such a host's capture). `None` means "not collected /
+    # not applicable", which is the honest value and what every reader guards on.
+    docker_absent = docker_ps is not None and \
+        "[docker not installed]" in "\n".join(docker_ps).lower()
+    if docker_ps is not None and not docker_absent:
         ps_lines, glued_network_lines = split_docker_section(list(docker_ps))
         containers = [c for c in parse_docker_ps(ps_lines) if c.get("status")]
         if any(line.strip().upper().startswith(DOCKER_NETWORK_HEADERS)
                for line in docker_ps):
             networks = parse_docker_networks(glued_network_lines)
-    if sections.get("docker_networks") is not None:
+    if sections.get("docker_networks") is not None and not docker_absent:
         networks = parse_docker_networks(list(sections["docker_networks"]))
 
     addresses = parse_net_addresses(list(sections.get("net_addresses", [])))["interfaces"] \
@@ -1815,7 +1836,7 @@ def parse_file(path: str, label: str = None) -> dict:
         text = handle.read()
     if not label:
         # Prefer the label the COLLECTOR recorded inside the file over the file name.
-        # The operator may have named the file anything ("kdw.de.txt"), and the same
+        # The operator may have named the file anything ("host.example.txt"), and the same
         # content under two names must not become two different hosts.
         found = re.search(r"^label=(.+)$", text, re.M)
         if found and found.group(1).strip():

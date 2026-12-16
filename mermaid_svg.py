@@ -1880,7 +1880,7 @@ def _edge_svg(edge: Edge, diagram: Diagram) -> str:
         path = _orthogonal_path(sx, sy, tx, ty, vertical)
 
     # ARROWHEADS ONLY ON DIRECTED OPERATORS. The marker used to be attached to every
-    # edge, so an undirected `Internet --- n_vds2867021` link was drawn with an
+    # edge, so an undirected `Internet --- n_host` link was drawn with an
     # arrowhead pointing at the host — the diagram claimed a direction the source does
     # not. `---` and `~~~` are plain links; `<--` and `<-->` point the other way or
     # both ways.

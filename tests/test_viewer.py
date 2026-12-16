@@ -1352,7 +1352,7 @@ check_true("stroke-width: the topology renders its 2px hub class",
            'stroke-width="2"' in _topo_svg)
 
 # --- 2. undirected edges get NO arrowhead
-# `_edge_svg` attached `marker-end` to every edge, so `Internet --- n_vds2867021` was
+# `_edge_svg` attached `marker-end` to every edge, so `Internet --- n_host` was
 # drawn with an arrow pointing at the host — the picture claimed a direction the
 # source does not. `---` and `~~~` are plain links.
 ARROW_DIAGRAM = """flowchart TB

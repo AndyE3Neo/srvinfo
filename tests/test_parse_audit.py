@@ -322,6 +322,10 @@ collector_version=2.4.0
 @@@END docker_ps@@@
 """
 na3 = parse_audit.parse_text(DOCKER_ABSENT, "dockerless")
+check("docker absent: container facts are None, not an empty list",
+      na3["facts"]["docker_containers"], None)
+check("docker absent: network facts are None too",
+      na3["facts"]["docker_networks"], None)
 for _section in ("docker_inspect_summary", "docker_container_env_keys",
                  "docker_version", "docker_images", "docker_networks",
                  "docker_volumes", "docker_info"):
@@ -863,10 +867,17 @@ _hy = parse_audit.parse_compose_secret_hygiene(_HYGIENE_SAMPLE)
 
 check("hygiene: files parsed", _hy["file_count"], 2)
 check("hygiene: two literal secrets counted",
-      _hy["secrets_literal"], 2)                       # GRAFANA_TOKEN + API_KEY
+      _hy["secrets_literal"], 1)                       # GRAFANA_TOKEN only
 check("hygiene: two variable references counted",
       _hy["secrets_variable"], 2)                      # POSTGRES_PASSWORD + REDIS
 check("hygiene: one placeholder counted", _hy["secrets_placeholder"], 1)
+# `API_KEY: ` (value on following YAML lines) is NOT a hardcoded literal. It used
+# to be counted as one, which turned `secrets:` and `traefik_forward_auth:` block
+# keys into "hardcoded secrets" and painted two clean hosts INSECURE.
+check("hygiene: nested or empty block key is counted separately",
+      _hy["secrets_nested"], 1)
+check("hygiene: nested block key verdict",
+      find(_hy["files"][0]["secrets"], key="API_KEY")["verdict"], "nested")
 check("hygiene: the host is insecure", _hy["secure"], False)
 check("hygiene: .env presence is recorded per file",
       [f["env_present"] for f in _hy["files"]], [True, False])
