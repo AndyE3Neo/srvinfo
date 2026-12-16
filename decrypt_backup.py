@@ -74,13 +74,13 @@ def _load_crypto():
 def decrypt_blob(blob: bytes, private_pem: bytes) -> bytes:
     """Расшифровать один файл. Бросает ValueError с понятной причиной.
 
-    ПОРЯДОК ВАЖЕН: сначала HMAC, потом AES. Файлы едут через открытый FTP, и
-    подмена шифротекста — реальный сценарий. Проверка тега ДО расшифровки
+    ПОРЯДОК ВАЖЕН: сначала HMAC, потом AES. Архив едет через сеть (раньше — по
+    открытому FTP, теперь S3 по HTTPS), и подмена шифротекста — реальный сценарий. Проверка тега ДО расшифровки
     означает, что повреждённые данные не доходят до AES вообще, поэтому
     padding-oracle невозможен.
 
-    ORDER MATTERS: HMAC first, AES second. These files cross plain FTP, so
-    ciphertext tampering is a real scenario. Verifying the tag BEFORE decryption
+    ORDER MATTERS: HMAC first, AES second. These files cross the network (plain FTP
+    before, S3 over HTTPS now), so ciphertext tampering is a real scenario. Verifying the tag BEFORE decryption
     means damaged data never reaches AES, which rules out a padding oracle.
 
     v1 archives (32-byte master key, no tag) are REFUSED, not tolerated. They
@@ -132,7 +132,7 @@ def decrypt_blob(blob: bytes, private_pem: bytes) -> bytes:
     # ONLY v2 IS ACCEPTED. A 32-byte master key means a v1 archive, which carries no
     # HMAC and therefore cannot be authenticated: a single flipped bit inside a
     # non-final CBC block leaves PKCS#7 padding valid and the corrupted plaintext
-    # decrypts "successfully". These files travel over plain FTP, so silent
+    # decrypts "successfully". These files travel the network, so silent
     # corruption is not hypothetical, and a restore that quietly returns wrong data
     # is worse than a restore that refuses.
     #

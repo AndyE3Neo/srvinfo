@@ -1133,7 +1133,7 @@ class DocBuilder:
         # a restore, when the only copy fails.
         body.append("\n## Формат архива / Archive format\n")
         body.append("Бэкап шифруется на хосте открытым ключом и только потом "
-                    "отправляется на FTP. Схема — encrypt-then-MAC: данные "
+                    "отправляется в S3 по HTTPS. Схема — encrypt-then-MAC: данные "
                     "шифрует AES-256-CBC, а поверх заголовка и шифротекста "
                     "считается HMAC-SHA256. Тег проверяется **до** расшифровки, "
                     "поэтому подмена по дороге отвергается, не доходя до AES.\n")
